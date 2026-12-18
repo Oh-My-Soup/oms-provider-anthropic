@@ -1,0 +1,35 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/provider-anthropic"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Anthropic Messages API provider (Slot 1, brokered HTTP, 4-breakpoint 20-block cache planner, verbatim signed replay)"
+
+[[interfaces]]
+slot = "provider"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "streaming_sse",
+    "json_fallback",
+    "parallel_tool_calls",
+    "prompt_cache_breakpoints",
+    "signed_thinking_replay",
+    "native_compaction_replay",
+    "refusal_isolation",
+]
+
+[[interfaces.capabilities]]
+cap = "network_connect"
+origin = "https://api.anthropic.com"
+protocol = "https"
+redirect_policy = { mode = "deny_all" }
+
+[[interfaces.capabilities]]
+cap = "secret_use"
+secret_handle = "anthropic-api-key"
+destination_origin = "https://api.anthropic.com"
+operation = "http_header_auth"

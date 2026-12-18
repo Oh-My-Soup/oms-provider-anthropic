@@ -1,0 +1,1420 @@
+//! Comprehensive test suite for `oms-provider-anthropic`
+//! (RFC-0001 v5 §§4.4 Slot 1, 5.2, 7 Phase 2, R9–R11, R19, B4).
+
+#![forbid(unsafe_code)]
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
+    CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot,
+    EffectLifecycleState, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch,
+    LogicalCallId, MessageRole, ModuleId, ModuleManifest, MountMode, NetworkProtocol, PolicyEpoch,
+    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
+    RunId, SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolCallSpec,
+    ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
+};
+use oms_provider_anthropic::{
+    encode_messages_request_with_options, encode_tool_outcome, AnthropicAuthMode,
+    AnthropicCacheTtl, AnthropicError, AnthropicMessagesConfig, AnthropicMessagesProvider,
+    AnthropicThinkingConfig, AtomicEpochProvider, EncodeOptions, EpochSnapshot, FixedClock,
+    InMemoryReplayPayloadStore, MalformedCorrelationKind, ReplayPayloadStore,
+    ANTHROPIC_MESSAGES_API_FAMILY, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA,
+    DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, DEFAULT_ANTHROPIC_VERSION, EXTENDED_CACHE_TTL_BETA,
+    INTERLEAVED_THINKING_BETA, MAX_CACHE_BREAKPOINTS, PROVIDER_MODULE_ID,
+};
+use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+// ============================================================================
+// Mock Host HTTP/Credential Broker & Fixtures
+// ============================================================================
+
+struct MockHttpBroker {
+    captured_requests: Mutex<Vec<HttpBrokerRequest>>,
+    queued_responses: Mutex<VecDeque<Result<HttpBrokerResponse, SdkError>>>,
+}
+
+impl MockHttpBroker {
+    fn new(responses: Vec<Result<HttpBrokerResponse, SdkError>>) -> Self {
+        Self {
+            captured_requests: Mutex::new(Vec::new()),
+            queued_responses: Mutex::new(responses.into()),
+        }
+    }
+
+    fn captured(&self) -> Vec<HttpBrokerRequest> {
+        self.captured_requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for MockHttpBroker {
+    async fn execute_http(&self, req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.captured_requests.lock().unwrap().push(req);
+        self.queued_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("MockHttpBroker ran out of queued responses")
+    }
+}
+
+fn sse_ok(body: &str) -> Result<HttpBrokerResponse, SdkError> {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
+    Ok(HttpBrokerResponse {
+        status: 200,
+        headers,
+        body: body.as_bytes().to_vec(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    })
+}
+
+fn json_ok_raw(raw_json: &str) -> Result<HttpBrokerResponse, SdkError> {
+    let mut headers = BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    Ok(HttpBrokerResponse {
+        status: 200,
+        headers,
+        body: raw_json.as_bytes().to_vec(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    })
+}
+
+fn default_config() -> AnthropicMessagesConfig {
+    AnthropicMessagesConfig::new(
+        DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+        "claude-sonnet-4-5",
+        ProviderAccountAffinity::new("acct-anthropic-primary").unwrap(),
+        SecretHandleId::new("anthropic-api-key").unwrap(),
+    )
+    .with_system_override("You are a precise OMS engineering assistant.")
+    .with_thinking(AnthropicThinkingConfig::enabled_with_budget(4096))
+    .with_max_tokens(8192)
+}
+
+fn sample_tool(name: &str) -> ToolDescriptor {
+    ToolDescriptor {
+        tool_id: name.to_owned(),
+        description: format!("Execute {name} via brokered host capabilities"),
+        input_schema_json: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" }
+            },
+            "required": ["path"]
+        }),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: Vec::new(),
+    }
+}
+
+fn msg(
+    entry_id: u64,
+    parent_entry_id: Option<u64>,
+    turn_id: u64,
+    role: MessageRole,
+    content: Vec<ContentBlock>,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id,
+        turn_id: TurnId::new(turn_id),
+        role,
+        content,
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn base_plan(
+    turn_id: u64,
+    messages: Vec<CanonicalMessage>,
+    tools: Vec<ToolDescriptor>,
+) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(turn_id),
+        attempt_id: AttemptId::initial(),
+        model: "claude-sonnet-4-5".to_owned(),
+        messages,
+        tools,
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: None,
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-anthropic-test").unwrap(),
+        plan_digest: ContentDigest::sha256_of(format!("plan-{turn_id}").as_bytes()),
+    }
+}
+
+async fn drain_events(mut rx: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    events
+}
+
+fn count_all_cache_breakpoints(body: &Value) -> (usize, Vec<String>) {
+    let mut count = 0usize;
+    let mut locations = Vec::new();
+
+    if let Some(sys) = body.get("system").and_then(Value::as_array) {
+        for (i, b) in sys.iter().enumerate() {
+            if b.get("cache_control").is_some() {
+                count += 1;
+                locations.push(format!("system[{i}]"));
+            }
+        }
+    }
+    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
+        for (i, t) in tools.iter().enumerate() {
+            if t.get("cache_control").is_some() {
+                count += 1;
+                locations.push(format!("tools[{i}]"));
+            }
+        }
+    }
+    if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+        for (m, msg) in msgs.iter().enumerate() {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for (b, block) in blocks.iter().enumerate() {
+                    if block.get("cache_control").is_some() {
+                        count += 1;
+                        let ty = block
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown");
+                        assert!(
+                            matches!(ty, "text" | "image" | "tool_use" | "tool_result"),
+                            "cache_control MUST NEVER be placed on non-cacheable block type `{ty}`"
+                        );
+                        locations.push(format!("messages[{m}].content[{b}]({ty})"));
+                    }
+                }
+            }
+        }
+    }
+    (count, locations)
+}
+
+// ============================================================================
+// TEST 1: SSE Streaming Text + Signed Thinking (Including Empty-Text Signed!)
+//         + Redacted Thinking + tool_use -> Byte-for-Byte Replay on Next Turn
+// ============================================================================
+
+#[tokio::test]
+async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
+    let empty_sig = "EqoBCkYIAxgCIkBEMPTY_TEXT_SIGNATURE_BYTES_==/+99";
+    let rich_sig_part1 = "EqoBCkYIAxgCIkBRICH_SIG_PART1_";
+    let rich_sig_part2 = "PART2_VERBATIM==";
+    let rich_sig_full = format!("{rich_sig_part1}{rich_sig_part2}");
+    let redacted_raw = r#"{"type":"redacted_thinking","data":"EmwK_OPAQUE_REDACTED_PAYLOAD_XYZ=="}"#;
+
+    let sse_turn1 = format!(
+        concat!(
+            "event: ping\n",
+            "data: {{\"type\":\"ping\"}}\n\n",
+            "event: message_start\n",
+            "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_ant_001\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{{\"input_tokens\":210,\"cache_creation_input_tokens\":50,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}}}}\n\n",
+            // Block 0: Signed thinking with EMPTY visible text!
+            "event: content_block_start\n",
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{empty_sig}\"}}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+            // Block 1: Signed thinking with streamed reasoning + split signature_delta
+            "event: content_block_start\n",
+            "data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting \"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"thinking_delta\",\"thinking\":\"Cargo.toml.\"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{rich_sig_part1}\"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{rich_sig_part2}\"}}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
+            // Block 2: Redacted thinking block (verbatim raw JSON)
+            "event: content_block_start\n",
+            "data: {{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{redacted_raw}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {{\"type\":\"content_block_stop\",\"index\":2}}\n\n",
+            // Block 3: Text block
+            "event: content_block_start\n",
+            "data: {{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{{\"type\":\"text_delta\",\"text\":\"Let me read Cargo.toml.\"}}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {{\"type\":\"content_block_stop\",\"index\":3}}\n\n",
+            // Block 4: tool_use block
+            "event: content_block_start\n",
+            "data: {{\"type\":\"content_block_start\",\"index\":4,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_01ABC\",\"name\":\"read_file\",\"input\":{{}}}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":4,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"path\\\":\"}}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {{\"type\":\"content_block_delta\",\"index\":4,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Cargo.toml\\\"}}\"}}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {{\"type\":\"content_block_stop\",\"index\":4}}\n\n",
+            "event: message_delta\n",
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":77}}}}\n\n",
+            "event: message_stop\n",
+            "data: {{\"type\":\"message_stop\"}}\n\n"
+        ),
+        empty_sig = empty_sig,
+        rich_sig_part1 = rich_sig_part1,
+        rich_sig_part2 = rich_sig_part2,
+        redacted_raw = redacted_raw,
+    );
+
+    let sse_turn2 = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ant_002\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":400,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"All set!\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(&sse_turn1), sse_ok(sse_turn2)]));
+    let clock = Arc::new(FixedClock::new(1_700_000_200_000));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker.clone())
+        .unwrap()
+        .with_clock(clock);
+
+    assert_eq!(provider.provider_id(), PROVIDER_MODULE_ID);
+
+    // Turn 1
+    let plan1 = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Check Cargo.toml".to_owned(),
+            }],
+        )],
+        vec![sample_tool("read_file")],
+    );
+
+    let (tx1, rx1) = mpsc::channel(64);
+    let result1 = provider.stream_turn(plan1, tx1).await.unwrap();
+    let events1 = drain_events(rx1).await;
+
+    assert_eq!(result1.response_id.as_deref(), Some("msg_ant_001"));
+    assert_eq!(result1.finish_reason, ProviderFinishReason::ToolCalls);
+    assert_eq!(result1.usage.input_tokens, 360); // 210 + 50 + 100
+    assert_eq!(result1.usage.cached_input_tokens, 100);
+    assert_eq!(result1.usage.output_tokens, 77);
+    assert_eq!(result1.tool_calls.len(), 1);
+    assert_eq!(
+        result1.tool_calls[0]
+            .provider_call_id
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "toolu_01ABC"
+    );
+    assert_eq!(
+        result1.tool_calls[0].arguments_json,
+        json!({ "path": "Cargo.toml" })
+    );
+
+    // Verify empty-text signed thinking block is preserved in assistant_content!
+    assert!(result1.assistant_content.iter().any(|b| matches!(
+        b,
+        ContentBlock::Reasoning { text, signature: Some(sig) }
+        if text.is_empty() && sig == empty_sig
+    )));
+    assert!(result1.assistant_content.iter().any(|b| matches!(
+        b,
+        ContentBlock::Reasoning { text, signature: Some(sig) }
+        if text == "Inspecting Cargo.toml." && sig == &rich_sig_full
+    )));
+
+    // Verify SignedBlock ReplayAttachment was produced and emitted.
+    let signed_att = result1
+        .replay_attachments
+        .iter()
+        .find(|a| a.replay_mode == ReplayMode::SignedBlock)
+        .expect("expected SignedBlock ReplayAttachment");
+    assert_eq!(signed_att.owner.as_str(), PROVIDER_MODULE_ID);
+    assert_eq!(
+        signed_att.compatibility_key.api_family,
+        ANTHROPIC_MESSAGES_API_FAMILY
+    );
+    assert!(events1.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ReplayAttachmentProduced(a) if a.replay_mode == ReplayMode::SignedBlock
+    )));
+
+    // Turn 2: feed Turn 1 assistant content + tool result + Turn 1 replay_attachments back!
+    let mut plan2 = base_plan(
+        2,
+        vec![
+            msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Check Cargo.toml".to_owned(),
+                }],
+            ),
+            msg(2, Some(1), 1, MessageRole::Assistant, result1.assistant_content),
+            msg(
+                3,
+                Some(2),
+                1,
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult(ToolResultBlock {
+                    logical_call_id: result1.tool_calls[0].logical_call_id,
+                    provider_call_id: result1.tool_calls[0].provider_call_id.clone(),
+                    provider_item_id: None,
+                    tool_name: "read_file".to_owned(),
+                    outcome: ToolOutcome::Completed {
+                        output: ToolOutput::text("[package]\nname = \"demo\""),
+                    },
+                })],
+            ),
+        ],
+        vec![sample_tool("read_file")],
+    );
+    plan2.replay_attachments = result1.replay_attachments.clone();
+
+    // Verify ProjectionConstraints protects the signed block span & groups atomic tool exchange!
+    let constraints = provider.projection_constraints(&plan2).await.unwrap();
+    assert!(
+        constraints
+            .atomic_exchange_groups
+            .iter()
+            .any(|g| g == &vec![2, 3]),
+        "expected atomic exchange group [2, 3], got {:?}",
+        constraints.atomic_exchange_groups
+    );
+    assert!(
+        constraints
+            .protected_spans
+            .iter()
+            .any(|s| s.start_entry <= 2 && s.end_entry >= 2),
+        "expected signed assistant entry 2 in protected_spans: {:?}",
+        constraints.protected_spans
+    );
+
+    let (tx2, _rx2) = mpsc::channel(32);
+    let result2 = provider.stream_turn(plan2, tx2).await.unwrap();
+    assert_eq!(result2.finish_reason, ProviderFinishReason::Stop);
+
+    // Inspect exact wire bytes sent on Turn 2!
+    let captured = broker.captured();
+    assert_eq!(captured.len(), 2);
+    let turn2_raw_body = std::str::from_utf8(&captured[1].body).unwrap();
+
+    // Exact byte-for-byte signed blocks must appear verbatim in Turn 2's HTTP request body!
+    let expected_empty_thinking = format!(
+        "{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"{empty_sig}\"}}"
+    );
+    let expected_rich_thinking = format!(
+        "{{\"type\":\"thinking\",\"thinking\":\"Inspecting Cargo.toml.\",\"signature\":\"{rich_sig_full}\"}}"
+    );
+    assert!(
+        turn2_raw_body.contains(&expected_empty_thinking),
+        "missing verbatim empty-text signed thinking in Turn 2 body: {turn2_raw_body}"
+    );
+    assert!(
+        turn2_raw_body.contains(&expected_rich_thinking),
+        "missing verbatim rich signed thinking in Turn 2 body: {turn2_raw_body}"
+    );
+    assert!(
+        turn2_raw_body.contains(redacted_raw),
+        "missing verbatim redacted_thinking in Turn 2 body: {turn2_raw_body}"
+    );
+
+    // Verify none of the signed blocks received `cache_control`!
+    let turn2_json: Value = serde_json::from_slice(&captured[1].body).unwrap();
+    let (bp_count, _locs) = count_all_cache_breakpoints(&turn2_json);
+    assert!(bp_count <= MAX_CACHE_BREAKPOINTS);
+}
+
+// ============================================================================
+// TEST 2: 4-Breakpoint Cap & 20-Block Lookback Placement Across Large
+//         Multi-Turn Conversations and Parallel Tool Batches
+// ============================================================================
+
+#[tokio::test]
+async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches() {
+    let config = default_config().with_cache_ttl(AnthropicCacheTtl::Extended1h);
+    let broker = Arc::new(MockHttpBroker::new(Vec::new()));
+    let provider = AnthropicMessagesProvider::new(config.clone(), broker).unwrap();
+
+    // Build a multi-turn transcript followed by a HUGE parallel tool batch (24 tool calls +
+    // 24 tool results = 48 blocks > CACHE_LOOKBACK_BLOCKS = 20!).
+    let mut messages = Vec::new();
+    let mut entry_id = 1u64;
+
+    // 4 historical user/assistant turns first (8 messages -> 8 blocks).
+    for turn in 1..=4u64 {
+        messages.push(msg(
+            entry_id,
+            entry_id.checked_sub(1).filter(|&p| p > 0),
+            turn,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: format!("Historical user question {turn}"),
+            }],
+        ));
+        entry_id += 1;
+        messages.push(msg(
+            entry_id,
+            Some(entry_id - 1),
+            turn,
+            MessageRole::Assistant,
+            vec![ContentBlock::Text {
+                text: format!("Historical assistant reply {turn}"),
+            }],
+        ));
+        entry_id += 1;
+    }
+
+    // Turn 5 user prompt (this ends the historical warm prefix before the giant parallel batch!).
+    let pre_batch_user_entry = entry_id;
+    messages.push(msg(
+        pre_batch_user_entry,
+        Some(pre_batch_user_entry - 1),
+        5,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Scan 24 files in parallel.".to_owned(),
+        }],
+    ));
+    entry_id += 1;
+
+    // Turn 5 assistant emits 24 parallel tool_use calls!
+    let batch_size = 24usize;
+    let mut parallel_calls = Vec::with_capacity(batch_size);
+    let mut parallel_results = Vec::with_capacity(batch_size);
+    for i in 0..batch_size {
+        let logical_id = LogicalCallId::new((i + 1) as u64);
+        let native_id = ProviderCallId::new(format!("toolu_par_{i:02}")).unwrap();
+        parallel_calls.push(ContentBlock::ToolCall(ToolCallSpec {
+            logical_call_id: logical_id,
+            provider_call_id: Some(native_id.clone()),
+            provider_item_id: None,
+            execution_owner: ExecutionOwner::Host,
+            tool_name: "read_file".to_owned(),
+            arguments_json: json!({ "path": format!("src/mod_{i:02}.rs") }),
+        }));
+        parallel_results.push(ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: logical_id,
+            provider_call_id: Some(native_id),
+            provider_item_id: None,
+            tool_name: "read_file".to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput::text(format!("contents of mod_{i:02}.rs")),
+            },
+        }));
+    }
+
+    let assistant_batch_entry = entry_id;
+    messages.push(msg(
+        assistant_batch_entry,
+        Some(pre_batch_user_entry),
+        5,
+        MessageRole::Assistant,
+        parallel_calls,
+    ));
+    entry_id += 1;
+
+    // Reverse tool results to also verify canonical ordering restoration!
+    parallel_results.reverse();
+    let tool_batch_entry = entry_id;
+    messages.push(msg(
+        tool_batch_entry,
+        Some(assistant_batch_entry),
+        5,
+        MessageRole::Tool,
+        parallel_results,
+    ));
+
+    let plan = base_plan(
+        6,
+        messages,
+        vec![sample_tool("read_file"), sample_tool("list_dir")],
+    );
+
+    let encoded =
+        encode_messages_request_with_options(&config, &plan, &EncodeOptions::new()).unwrap();
+
+    // 1. Hard 4-breakpoint cap strictly enforced across system + tools + messages!
+    let (total_bp, locations) = count_all_cache_breakpoints(&encoded.body);
+    assert_eq!(
+        total_bp, MAX_CACHE_BREAKPOINTS,
+        "expected exactly 4 breakpoints (system, tools, historical warm prefix, continuation edge), got {locations:?}"
+    );
+    assert_eq!(encoded.cache_plan.breakpoints.len(), MAX_CACHE_BREAKPOINTS);
+
+    // 2. Lookback bridge was placed because the 48-block parallel tool exchange exceeds 20-block lookback!
+    assert!(encoded.cache_plan.lookback_bridge_placed);
+
+    // Verify system[0], tools[1], historical pre-batch user message, and trailing tool_result all got cache_control!
+    assert!(locations.iter().any(|l| l == "system[0]"));
+    assert!(locations.iter().any(|l| l == "tools[1]"));
+    let msg_bps: Vec<_> = encoded
+        .cache_plan
+        .breakpoints
+        .iter()
+        .filter_map(|bp| match *bp {
+            oms_provider_anthropic::BreakpointTarget::Message {
+                message_index,
+                block_index,
+                flat_block_position,
+            } => Some((message_index, block_index, flat_block_position)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(msg_bps.len(), 2);
+    // Gap between historical warm prefix breakpoint and continuation edge exceeds CACHE_LOOKBACK_BLOCKS!
+    assert!(
+        (msg_bps[1].2 - msg_bps[0].2) as usize > CACHE_LOOKBACK_BLOCKS,
+        "expected bridge gap > 20 blocks across parallel tool batch, got {:?}",
+        msg_bps
+    );
+    // Historical breakpoint sits on the pre-batch user message (index 8) so the prior warm prefix hits!
+    assert_eq!(msg_bps[0].0, 8);
+    // Continuation edge sits on the final tool_result (message 10, block 23)!
+    assert_eq!(msg_bps[1].0, 10);
+    assert_eq!(msg_bps[1].1, 23);
+
+    // 3. Extended 1h cache TTL emitted both `ttl: "1h"` and the beta header token.
+    assert!(encoded
+        .required_betas
+        .iter()
+        .any(|b| b == EXTENDED_CACHE_TTL_BETA));
+    assert_eq!(
+        encoded.body["system"][0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+
+    // 4. Canonical ordering of reversed parallel tool_results was restored!
+    let tool_msg_blocks = encoded.body["messages"][10]["content"].as_array().unwrap();
+    assert_eq!(tool_msg_blocks.len(), 24);
+    assert_eq!(tool_msg_blocks[0]["tool_use_id"], "toolu_par_00");
+    assert_eq!(tool_msg_blocks[23]["tool_use_id"], "toolu_par_23");
+
+    // 5. ProjectionConstraints counts provider-visible blocks separately from tokens and reports
+    //    atomic exchange groups & warm prefix boundaries.
+    let constraints = provider.projection_constraints(&plan).await.unwrap();
+    // 1 system + 2 tools + 9 prior messages + 24 tool_use + 24 tool_result = 60 provider blocks!
+    assert_eq!(encoded.cache_plan.total_provider_blocks, 60);
+    assert_eq!(constraints.cacheable_block_positions.len(), 60);
+    assert!(constraints.warm_prefix_boundaries.contains(&msg_bps[0].2));
+    assert!(constraints.warm_prefix_boundaries.contains(&msg_bps[1].2));
+    assert!(constraints
+        .atomic_exchange_groups
+        .iter()
+        .any(|g| g == &vec![assistant_batch_entry, tool_batch_entry]));
+}
+
+// ============================================================================
+// TEST 3: Signed Compaction (`NativeCompaction`) + Verbatim `tool_changes`
+//         Preserved Byte-for-Byte; Foreign Attachment Ignored Safely
+// ============================================================================
+
+#[tokio::test]
+async fn test_3_signed_compaction_verbatim_tool_changes_and_foreign_attachment_isolation() {
+    // Deliberately unsorted key order inside compaction & tool_changes to prove ZERO re-serialization!
+    let exact_compaction_raw = r#"{"type":"compaction","signature":"sig_compact_EXACT_987==","content":"Compacted summary of turns 1..10","tool_changes":[{"z_action":"added","a_tool":"read_file","meta":{"zeta":2,"alpha":1}}]}"#;
+
+    let compaction_sse = format!(
+        concat!(
+            "event: message_start\n",
+            "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_cmp_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{{\"input_tokens\":5000,\"output_tokens\":1}}}}}}\n\n",
+            "event: content_block_start\n",
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{exact_compaction_raw}}}\n\n",
+            "event: content_block_stop\n",
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+            "event: message_delta\n",
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"compaction\"}},\"usage\":{{\"output_tokens\":320,\"iterations\":[{{\"type\":\"compaction\",\"input_tokens\":5000,\"output_tokens\":320,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":100}}]}}}}\n\n",
+            "event: message_stop\n",
+            "data: {{\"type\":\"message_stop\"}}\n\n"
+        ),
+        exact_compaction_raw = exact_compaction_raw
+    );
+
+    let turn2_json = r#"{"id":"msg_after_cmp","type":"message","role":"assistant","content":[{"type":"text","text":"Continuing from compaction."}],"stop_reason":"end_turn","usage":{"input_tokens":800,"output_tokens":15}}"#;
+
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        sse_ok(&compaction_sse),
+        json_ok_raw(turn2_json),
+    ]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker.clone()).unwrap();
+
+    // Turn 1: compaction turn
+    let plan1 = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Summarize long history.".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+    let (tx1, _rx1) = mpsc::channel(32);
+    let res1 = provider.stream_turn(plan1, tx1).await.unwrap();
+
+    // Iteration billing summed cleanly: 5000 + 2000 + 100 = 7100 total input, 2000 cached.
+    assert_eq!(res1.usage.input_tokens, 7100);
+    assert_eq!(res1.usage.cached_input_tokens, 2000);
+    assert_eq!(res1.usage.output_tokens, 320);
+
+    let comp_att = res1
+        .replay_attachments
+        .iter()
+        .find(|a| a.replay_mode == ReplayMode::NativeCompaction)
+        .expect("expected NativeCompaction ReplayAttachment")
+        .clone();
+
+    // Construct a FOREIGN ReplayAttachment (from OpenAI / incompatible key) and verify it is
+    // stripped/ignored safely without failing or leaking into Anthropic wire body!
+    let foreign_att = ReplayAttachment {
+        owner: ModuleId::new("oms/provider-openai").unwrap(),
+        format_version: semver::Version::new(0, 1, 0),
+        scope: "turn:1:signed_blocks".to_owned(),
+        covered_entries: vec![2],
+        base_projection_digest: ContentDigest::sha256_of(b"foreign"),
+        compatibility_key: ReplayCompatibilityKey {
+            provider_impl: "oms/provider-openai".to_owned(),
+            api_family: "openai_responses".to_owned(),
+            endpoint: "https://api.openai.com/v1/responses".to_owned(),
+            account_scope: ProviderAccountAffinity::new("acct-other").unwrap(),
+            model_compat_class: "openai-responses-v1".to_owned(),
+            encoding_rev: "responses-v1".to_owned(),
+        },
+        payload_ref: BlobRef::new("blob:sha256:0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+        replay_mode: ReplayMode::SignedBlock,
+    };
+
+    // Also test same-owner attachment with mismatched compatibility_key (different account scope).
+    let mut mismatched_acct_att = comp_att.clone();
+    mismatched_acct_att.compatibility_key.account_scope =
+        ProviderAccountAffinity::new("acct-different-org").unwrap();
+
+    // Turn 2: replay native compaction + follow-up user turn + foreign attachments.
+    let mut plan2 = base_plan(
+        2,
+        vec![
+            msg(2, None, 1, MessageRole::Assistant, Vec::new()),
+            msg(
+                3,
+                Some(2),
+                2,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Now apply the fix.".to_owned(),
+                }],
+            ),
+        ],
+        Vec::new(),
+    );
+    plan2.replay_attachments = vec![comp_att, foreign_att, mismatched_acct_att];
+
+    // Check encoding stats for foreign stripping.
+    let encoded_check = encode_messages_request_with_options(
+        provider.config(),
+        &plan2,
+        &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+    )
+    .unwrap();
+    assert_eq!(encoded_check.stripped_foreign_attachments, 2);
+
+    let (tx2, _rx2) = mpsc::channel(32);
+    let res2 = provider.stream_turn(plan2, tx2).await.unwrap();
+    assert_eq!(res2.response_id.as_deref(), Some("msg_after_cmp"));
+
+    let captured = broker.captured();
+    let req2 = &captured[1];
+    let raw_body = std::str::from_utf8(&req2.body).unwrap();
+
+    // Exact verbatim compaction + unsorted `tool_changes` bytes MUST be preserved byte-for-byte!
+    assert!(
+        raw_body.contains(exact_compaction_raw),
+        "verbatim compaction block with unsorted tool_changes was mutated!\nbody={raw_body}"
+    );
+    // Compaction beta header automatically enabled when replaying signed compaction!
+    let beta_hdr = req2
+        .headers
+        .get("anthropic-beta")
+        .expect("expected anthropic-beta header");
+    assert!(
+        beta_hdr.contains(COMPACTION_BETA),
+        "expected {COMPACTION_BETA} in anthropic-beta header `{beta_hdr}`"
+    );
+}
+
+// ============================================================================
+// TEST 4: Non-Empty `is_error: true` Tool Result Guarantee & Refusal Isolation
+// ============================================================================
+
+#[tokio::test]
+async fn test_4_non_empty_error_tool_results_and_refusal_isolation() {
+    // Part A: Every error-like ToolOutcome guarantees `is_error: true` AND non-empty,
+    // non-whitespace content — even when caller supplied empty or whitespace-only text!
+    let cases = vec![
+        ToolOutcome::Failed {
+            error_code: String::new(),
+            message: "   ".to_owned(),
+            retryable: false,
+        },
+        ToolOutcome::Denied {
+            reason: String::new(),
+            hard_denial: true,
+        },
+        ToolOutcome::Cancelled {
+            reason: "\t\n ".to_owned(),
+            non_execution_proven: false,
+        },
+        ToolOutcome::OutcomeUnknown {
+            reason: String::new(),
+            last_observed_state: EffectLifecycleState::Dispatched,
+        },
+        ToolOutcome::Completed {
+            output: ToolOutput {
+                content_blocks: vec![ContentBlock::Text {
+                    text: "   ".to_owned(),
+                }],
+                details_json: Value::Null,
+                is_error: true,
+                artifacts: Vec::new(),
+            },
+        },
+    ];
+
+    for outcome in &cases {
+        let (content, is_error) = encode_tool_outcome(outcome);
+        assert!(is_error, "expected is_error=true for {outcome:?}");
+        assert!(
+            !content.trim().is_empty(),
+            "expected non-empty non-whitespace content for {outcome:?}, got `{content}`"
+        );
+    }
+
+    // Verify wire encoding sets `"is_error": true` and non-empty `"content"`.
+    let call_id = ProviderCallId::new("toolu_err_01").unwrap();
+    let err_plan = base_plan(
+        1,
+        vec![
+            msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: "Run tool".to_owned(),
+                }],
+            ),
+            msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                vec![ContentBlock::ToolCall(ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(call_id.clone()),
+                    provider_item_id: None,
+                    execution_owner: ExecutionOwner::Host,
+                    tool_name: "read_file".to_owned(),
+                    arguments_json: json!({ "path": "secret.txt" }),
+                })],
+            ),
+            msg(
+                3,
+                Some(2),
+                1,
+                MessageRole::Tool,
+                vec![ContentBlock::ToolResult(ToolResultBlock {
+                    logical_call_id: LogicalCallId::new(1),
+                    provider_call_id: Some(call_id),
+                    provider_item_id: None,
+                    tool_name: "read_file".to_owned(),
+                    outcome: ToolOutcome::Denied {
+                        reason: "   ".to_owned(),
+                        hard_denial: true,
+                    },
+                })],
+            ),
+        ],
+        vec![sample_tool("read_file")],
+    );
+    let encoded_err =
+        encode_messages_request_with_options(&default_config(), &err_plan, &EncodeOptions::new())
+            .unwrap();
+    let tr_block = &encoded_err.body["messages"][2]["content"][0];
+    assert_eq!(tr_block["type"], "tool_result");
+    assert_eq!(tr_block["is_error"], true);
+    assert!(
+        !tr_block["content"].as_str().unwrap().trim().is_empty(),
+        "tool_result content must be non-empty when is_error=true"
+    );
+
+    // Part B: Refusal continuation isolation (`stop_reason == "refusal"`).
+    let refusal_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_refusal_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":50,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"I cannot assist with that.\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_refused_call\",\"name\":\"read_file\",\"input\":{\"path\":\"x\"}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"Policy restriction triggered\"}},\"usage\":{\"output_tokens\":18}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(refusal_sse)]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Sensitive request".to_owned(),
+            }],
+        )],
+        vec![sample_tool("read_file")],
+    );
+
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider.stream_turn(plan, tx).await.unwrap();
+    let events = drain_events(rx).await;
+
+    assert_eq!(result.finish_reason, ProviderFinishReason::Refusal);
+    // Refusal diagnostics and refused tool calls MUST NOT enter canonical assistant_content or tool_calls!
+    assert!(
+        result.assistant_content.is_empty(),
+        "refusal content leaked into canonical replay: {:?}",
+        result.assistant_content
+    );
+    assert!(result.tool_calls.is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+        "refused turn MUST NOT propose client tool calls"
+    );
+    let refusal_ev = events.iter().find_map(|e| match e {
+        ProviderEvent::RefusalDiagnostic {
+            message,
+            provider_code,
+        } => Some((message.as_str(), provider_code.as_deref())),
+        _ => None,
+    });
+    assert_eq!(
+        refusal_ev,
+        Some((
+            "Refusal (cyber): Policy restriction triggered",
+            Some("cyber")
+        ))
+    );
+}
+
+// ============================================================================
+// TEST 5: RFC-0001 B4 Duplicate & Missing/Empty `tool_use.id` Rejected
+//         BEFORE Execution (Zero Synthetic IDs, Zero ToolCallProposed)
+// ============================================================================
+
+#[tokio::test]
+async fn test_5_b4_duplicate_and_missing_tool_use_id_rejected_before_execution() {
+    // Case A: Duplicate `tool_use.id` across two parallel calls in the same batch.
+    let dup_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_dup_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_DUP_42\",\"name\":\"read_file\",\"input\":{\"path\":\"a.rs\"}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_DUP_42\",\"name\":\"list_dir\",\"input\":{\"path\":\".\"}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":25}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    // Case B: Empty/whitespace `tool_use.id`.
+    let empty_id_sse = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_empty_01\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"   \",\"name\":\"read_file\",\"input\":{\"path\":\"a.rs\"}}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":10}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        sse_ok(dup_sse),
+        sse_ok(empty_id_sse),
+    ]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Inspect files".to_owned(),
+            }],
+        )],
+        vec![sample_tool("read_file"), sample_tool("list_dir")],
+    );
+
+    // Duplicate ID rejection
+    let (tx1, rx1) = mpsc::channel(32);
+    let err1 = provider
+        .stream_turn_typed(plan.clone(), tx1)
+        .await
+        .expect_err("duplicate tool_use.id batch MUST be rejected");
+    let events1 = drain_events(rx1).await;
+
+    assert!(err1.is_malformed_native_correlation());
+    match err1 {
+        AnthropicError::MalformedNativeCorrelation {
+            kind,
+            logical_call_ids,
+            native_call_id,
+            ..
+        } => {
+            assert_eq!(kind, MalformedCorrelationKind::DuplicateToolUseId);
+            assert_eq!(logical_call_ids.len(), 2);
+            assert_ne!(logical_call_ids[0], logical_call_ids[1]);
+            assert_eq!(native_call_id.as_deref(), Some("toolu_DUP_42"));
+        }
+        other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
+    }
+    assert!(!events1
+        .iter()
+        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+
+    // Missing/whitespace ID rejection
+    let (tx2, rx2) = mpsc::channel(32);
+    let err2 = provider
+        .stream_turn_typed(plan, tx2)
+        .await
+        .expect_err("empty tool_use.id MUST be rejected");
+    let events2 = drain_events(rx2).await;
+
+    assert!(err2.is_malformed_native_correlation());
+    match err2 {
+        AnthropicError::MalformedNativeCorrelation {
+            kind,
+            logical_call_ids,
+            native_call_id,
+            ..
+        } => {
+            assert_eq!(kind, MalformedCorrelationKind::MissingOrEmptyToolUseId);
+            assert_eq!(logical_call_ids.len(), 1);
+            assert_eq!(native_call_id, None);
+        }
+        other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
+    }
+    assert!(!events2
+        .iter()
+        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+}
+
+// ============================================================================
+// TEST 6: Brokered `x-api-key` + OAuth Mode + `RedirectPolicy::DenyAll`
+//         + `oms-module.toml` Manifest Validation
+// ============================================================================
+
+#[tokio::test]
+async fn test_6_brokered_auth_redirect_policy_and_manifest_validation() {
+    // 1. Validate `oms-module.toml` against `oms_contracts::ModuleManifest`.
+    let manifest_toml = include_str!("../oms-module.toml");
+    let manifest = ModuleManifest::from_toml_str(manifest_toml)
+        .expect("oms-module.toml MUST parse and pass ModuleManifest::validate");
+    assert_eq!(manifest.module_id.as_str(), "oms/provider-anthropic");
+    assert_eq!(
+        manifest.module_package_version,
+        semver::Version::new(0, 1, 0)
+    );
+    assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
+    assert_eq!(manifest.interfaces.len(), 1);
+    let iface = &manifest.interfaces[0];
+    assert_eq!(iface.slot, ContractSlot::Provider);
+    assert!(iface.capabilities.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::NetworkConnect {
+            origin,
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+        } if origin == "https://api.anthropic.com"
+    )));
+    assert!(iface.capabilities.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::SecretUse {
+            secret_handle,
+            destination_origin,
+            ..
+        } if secret_handle.as_str() == "anthropic-api-key"
+            && destination_origin == "https://api.anthropic.com"
+    )));
+
+    // 2. Reject forbidden `RedirectPolicy::AllowListedOrigins`.
+    let bad_cfg = default_config().with_redirect_policy(RedirectPolicy::AllowListedOrigins {
+        origins: vec!["https://evil.example".to_owned()],
+    });
+    let broker_err = Arc::new(MockHttpBroker::new(Vec::new()));
+    assert!(matches!(
+        AnthropicMessagesProvider::new(bad_cfg, broker_err),
+        Err(AnthropicError::InvalidConfig(_))
+    ));
+
+    // 3. Verify brokered `x-api-key`, `anthropic-version`, `anthropic-beta`, `RedirectPolicy::DenyAll`,
+    //    live fencing epochs, and ZERO raw key headers in request!
+    let ok_json = r#"{"id":"msg_auth_01","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#;
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        json_ok_raw(ok_json),
+        json_ok_raw(ok_json),
+    ]));
+    let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
+        lease_epoch: LeaseEpoch::new(7),
+        policy_epoch: PolicyEpoch::new(3),
+        capability_epoch: CapabilityEpoch::new(11),
+    }));
+
+    let api_key_provider = AnthropicMessagesProvider::new(default_config(), broker.clone())
+        .unwrap()
+        .with_epoch_provider(epochs.clone());
+
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+
+    let (tx1, _rx1) = mpsc::channel(16);
+    api_key_provider.stream_turn(plan.clone(), tx1).await.unwrap();
+
+    // Also test OAuth bearer mode (`authorization` + `"Bearer "`).
+    let oauth_cfg = default_config()
+        .with_auth_mode(AnthropicAuthMode::OAuthBearer)
+        .with_compaction_beta(true);
+    let oauth_provider = AnthropicMessagesProvider::new(oauth_cfg, broker.clone())
+        .unwrap()
+        .with_epoch_provider(epochs);
+    let (tx2, _rx2) = mpsc::channel(16);
+    oauth_provider.stream_turn(plan, tx2).await.unwrap();
+
+    let captured = broker.captured();
+    assert_eq!(captured.len(), 2);
+
+    // Check API-key brokered request
+    let req_key = &captured[0];
+    assert_eq!(req_key.method, "POST");
+    assert_eq!(req_key.url, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT);
+    assert_eq!(
+        req_key.secret_handle.as_ref().unwrap().as_str(),
+        "anthropic-api-key"
+    );
+    assert_eq!(req_key.credential_header.as_deref(), Some("x-api-key"));
+    assert_eq!(req_key.credential_prefix, None);
+    assert_eq!(req_key.redirect_policy, RedirectPolicy::DenyAll);
+    assert_eq!(
+        req_key.headers.get("anthropic-version").map(String::as_str),
+        Some(DEFAULT_ANTHROPIC_VERSION)
+    );
+    assert!(req_key
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .contains(INTERLEAVED_THINKING_BETA));
+    assert!(!req_key.headers.contains_key("x-api-key"));
+    assert!(!req_key.headers.contains_key("authorization"));
+    assert_eq!(req_key.lease_epoch, LeaseEpoch::new(7));
+    assert_eq!(req_key.policy_epoch, PolicyEpoch::new(3));
+    assert_eq!(req_key.capability_epoch, CapabilityEpoch::new(11));
+
+    // Check OAuth brokered request
+    let req_oauth = &captured[1];
+    assert_eq!(
+        req_oauth.credential_header.as_deref(),
+        Some("authorization")
+    );
+    assert_eq!(req_oauth.credential_prefix.as_deref(), Some("Bearer "));
+    assert!(req_oauth
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .contains(COMPACTION_BETA));
+    assert!(!req_oauth.headers.contains_key("authorization"));
+}
+
+// ============================================================================
+// TEST 7: Replay Store SHA-256 Digest Integrity Tamper Detection
+// ============================================================================
+
+#[tokio::test]
+async fn test_7_replay_payload_integrity_tamper_rejected() {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let valid_ref = BlobRef::new(
+        "blob:sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    )
+    .unwrap();
+    store.store_bytes(valid_ref.clone(), b"tampered-payload-bytes".to_vec());
+
+    let cfg = default_config();
+    let mut plan = base_plan(
+        1,
+        vec![msg(1, None, 1, MessageRole::Assistant, Vec::new())],
+        Vec::new(),
+    );
+    plan.replay_attachments.push(ReplayAttachment {
+        owner: ModuleId::new(PROVIDER_MODULE_ID).unwrap(),
+        format_version: semver::Version::new(0, 1, 0),
+        scope: "turn:1:signed_blocks".to_owned(),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"base"),
+        compatibility_key: cfg.compatibility_key(),
+        payload_ref: valid_ref,
+        replay_mode: ReplayMode::SignedBlock,
+    });
+
+    let err = encode_messages_request_with_options(
+        &cfg,
+        &plan,
+        &EncodeOptions::new().with_replay_store(store.as_ref()),
+    )
+    .expect_err("tampered SHA-256 replay blob MUST fail integrity check");
+
+    assert!(matches!(err, AnthropicError::ReplayIntegrityError(_)));
+}
+
+// ============================================================================
+// TEST 8: Multi-Turn 20-Block Lookback + Non-Cacheable Block Counting +
+//         SSE Error Frame & HTTP Status Mapping
+// ============================================================================
+
+#[tokio::test]
+async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
+    // 1. Verify non-cacheable blocks (`thinking` / `redacted_thinking`) occupy flat provider
+    //    block positions while being excluded from `cacheable_block_positions` and NEVER
+    //    receiving `cache_control`.
+    let raw_thinking = r#"{"type":"thinking","thinking":"deep thought","signature":"sig_nc_001"}"#;
+    let json_turn1 = format!(
+        r#"{{"id":"msg_nc_1","type":"message","role":"assistant","content":[{raw_thinking},{{"type":"text","text":"answer 1"}}],"stop_reason":"end_turn","usage":{{"input_tokens":100,"output_tokens":20}}}}"#
+    );
+
+    // 2. SSE `error` frame -> AnthropicError::ProviderResponseFailed.
+    let err_sse = concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+    );
+
+    // 3. HTTP 429 status -> AnthropicError::HttpStatus.
+    let http_429 = Ok(HttpBrokerResponse {
+        status: 429,
+        headers: BTreeMap::new(),
+        body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}"#
+            .to_vec(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    });
+
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        json_ok_raw(&json_turn1),
+        sse_ok(err_sse),
+        http_429,
+    ]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+
+    let (tx1, _rx1) = mpsc::channel(16);
+    let r1 = provider
+        .stream_turn(
+            base_plan(
+                1,
+                vec![msg(
+                    1,
+                    None,
+                    1,
+                    MessageRole::User,
+                    vec![ContentBlock::Text {
+                        text: "Turn 1".to_owned(),
+                    }],
+                )],
+                Vec::new(),
+            ),
+            tx1,
+        )
+        .await
+        .unwrap();
+
+    // Build 26-message multi-turn history where message index 1 carries the signed thinking block!
+    let mut long_msgs = vec![
+        msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Turn 1".to_owned(),
+            }],
+        ),
+        msg(2, Some(1), 1, MessageRole::Assistant, r1.assistant_content),
+    ];
+    let mut eid = 3u64;
+    for turn in 2..=14u64 {
+        long_msgs.push(msg(
+            eid,
+            Some(eid - 1),
+            turn,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: format!("Question {turn}"),
+            }],
+        ));
+        eid += 1;
+        long_msgs.push(msg(
+            eid,
+            Some(eid - 1),
+            turn,
+            MessageRole::Assistant,
+            vec![ContentBlock::Text {
+                text: format!("Answer {turn}"),
+            }],
+        ));
+        eid += 1;
+    }
+
+    let mut long_plan = base_plan(15, long_msgs, Vec::new());
+    long_plan.replay_attachments = r1.replay_attachments;
+
+    let encoded = encode_messages_request_with_options(
+        provider.config(),
+        &long_plan,
+        &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+    )
+    .unwrap();
+
+    // 1 system block + 28 message blocks + 1 non-cacheable thinking block = 30 total blocks,
+    // while only 29 blocks are cacheable (thinking at flat index 2 is skipped)!
+    assert_eq!(encoded.cache_plan.total_provider_blocks, 30);
+    assert_eq!(encoded.cache_plan.cacheable_block_positions.len(), 29);
+    assert!(!encoded.cache_plan.cacheable_block_positions.contains(&2));
+    assert!(encoded.cache_plan.lookback_bridge_placed);
+    let (bp_count, _) = count_all_cache_breakpoints(&encoded.body);
+    assert!(bp_count <= MAX_CACHE_BREAKPOINTS);
+
+    // SSE error event handling
+    let (tx2, _rx2) = mpsc::channel(16);
+    let err_sse_res = provider
+        .stream_turn_typed(
+            base_plan(
+                16,
+                vec![msg(
+                    1,
+                    None,
+                    16,
+                    MessageRole::User,
+                    vec![ContentBlock::Text {
+                        text: "hi".to_owned(),
+                    }],
+                )],
+                Vec::new(),
+            ),
+            tx2,
+        )
+        .await
+        .expect_err("SSE error event must return ProviderResponseFailed");
+    assert!(matches!(
+        err_sse_res,
+        AnthropicError::ProviderResponseFailed {
+            code: Some(ref c),
+            ..
+        } if c == "overloaded_error"
+    ));
+
+    // HTTP 429 handling
+    let (tx3, _rx3) = mpsc::channel(16);
+    let err_http_res = provider
+        .stream_turn_typed(
+            base_plan(
+                17,
+                vec![msg(
+                    1,
+                    None,
+                    17,
+                    MessageRole::User,
+                    vec![ContentBlock::Text {
+                        text: "hi".to_owned(),
+                    }],
+                )],
+                Vec::new(),
+            ),
+            tx3,
+        )
+        .await
+        .expect_err("HTTP 429 must return HttpStatus");
+    assert!(matches!(
+        err_http_res,
+        AnthropicError::HttpStatus {
+            status: 429,
+            provider_code: Some(ref c),
+            ..
+        } if c == "rate_limit_error"
+    ));
+}
