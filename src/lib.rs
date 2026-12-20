@@ -53,7 +53,10 @@ pub use encode::{
     ContributionResolver, EncodeOptions, EncodedMessagesRequest, InMemoryContributionResolver,
 };
 pub use error::{AnthropicError, MalformedCorrelationKind};
-pub use parse::{is_sse_response, parse_messages_body, parse_messages_stream, ParseContext};
+pub use parse::{
+    is_sse_response, parse_messages_body, parse_messages_stream, ParseContext, MAX_SSE_BODY_BYTES,
+    MAX_SSE_LINE_BYTES,
+};
 pub use provider::AnthropicMessagesProvider;
 pub use replay::{
     load_verified_payload, store_verified_payload, AnthropicCallCorrelation,

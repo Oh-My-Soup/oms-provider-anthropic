@@ -15,13 +15,14 @@ use oms_contracts::{
     ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_anthropic::{
-    encode_messages_request_with_options, encode_tool_outcome, AnthropicAuthMode,
-    AnthropicCacheTtl, AnthropicError, AnthropicMessagesConfig, AnthropicMessagesProvider,
-    AnthropicThinkingConfig, AtomicEpochProvider, EncodeOptions, EpochSnapshot, FixedClock,
-    InMemoryReplayPayloadStore, MalformedCorrelationKind, ReplayPayloadStore,
-    ANTHROPIC_MESSAGES_API_FAMILY, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA,
-    DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, DEFAULT_ANTHROPIC_VERSION, EXTENDED_CACHE_TTL_BETA,
-    INTERLEAVED_THINKING_BETA, MAX_CACHE_BREAKPOINTS, PROVIDER_MODULE_ID,
+    encode_messages_request_with_options, encode_tool_outcome, parse_messages_stream,
+    AnthropicAuthMode, AnthropicCacheTtl, AnthropicError, AnthropicMessagesConfig,
+    AnthropicMessagesProvider, AnthropicThinkingConfig, AtomicEpochProvider, EncodeOptions,
+    EpochSnapshot, FixedClock, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
+    MalformedCorrelationKind, ParseContext, ReplayPayloadStore, ANTHROPIC_MESSAGES_API_FAMILY,
+    CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+    DEFAULT_ANTHROPIC_VERSION, EXTENDED_CACHE_TTL_BETA, INTERLEAVED_THINKING_BETA,
+    MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, PROVIDER_MODULE_ID,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::{json, Value};
@@ -1417,4 +1418,149 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
             ..
         } if c == "rate_limit_error"
     ));
+}
+
+// ============================================================================
+// TEST 9 (M4): HTTP Error-Body Credential Scrubbing & Bounded Lazy SSE Parsing
+// ============================================================================
+
+#[tokio::test]
+async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
+    let plan = base_plan(
+        1,
+        vec![msg(
+            1,
+            None,
+            1,
+            MessageRole::User,
+            vec![ContentBlock::Text {
+                text: "Ping".to_owned(),
+            }],
+        )],
+        Vec::new(),
+    );
+
+    // 9A: JSON HTTP 401 echoing `sk-ant-...` and `x-api-key: ...`
+    let http_401_json = Ok(HttpBrokerResponse {
+        status: 401,
+        headers: BTreeMap::new(),
+        body: br#"{"type":"error","error":{"type":"authentication_error","message":"Invalid x-api-key: sk-ant-api03-supersecret999999. Also rejected Bearer oauth_tok_abc123 and sk-legacy-secret42."}}"#
+            .to_vec(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    });
+
+    // 9B: Raw non-JSON HTTP 502 error body leaking `x-api-key: raw_key_777` and `Bearer jwt.part.sig`
+    let http_502_raw = Ok(HttpBrokerResponse {
+        status: 502,
+        headers: BTreeMap::new(),
+        body: b"Proxy upstream error for x-api-key: raw_key_777 with Authorization: Bearer jwt.part.sig777 on sk-ant-rawkey888".to_vec(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    });
+
+    let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_502_raw]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+
+    let (tx1, _rx1) = mpsc::channel(8);
+    let err1 = provider
+        .stream_turn_typed(plan.clone(), tx1)
+        .await
+        .expect_err("HTTP 401 must fail");
+    match err1 {
+        AnthropicError::HttpStatus {
+            status,
+            provider_code,
+            body_excerpt,
+        } => {
+            assert_eq!(status, 401);
+            assert_eq!(provider_code.as_deref(), Some("authentication_error"));
+            assert!(!body_excerpt.contains("sk-ant-api03"));
+            assert!(!body_excerpt.contains("supersecret999999"));
+            assert!(!body_excerpt.contains("oauth_tok_abc123"));
+            assert!(!body_excerpt.contains("sk-legacy-secret42"));
+            assert!(body_excerpt.contains("x-api-key: [REDACTED]."));
+            assert!(body_excerpt.contains("Bearer [REDACTED]"));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    let (tx2, _rx2) = mpsc::channel(8);
+    let err2 = provider
+        .stream_turn_typed(plan, tx2)
+        .await
+        .expect_err("HTTP 502 must fail");
+    match err2 {
+        AnthropicError::HttpStatus {
+            status,
+            body_excerpt,
+            ..
+        } => {
+            assert_eq!(status, 502);
+            assert!(!body_excerpt.contains("raw_key_777"));
+            assert!(!body_excerpt.contains("sig777"));
+            assert!(!body_excerpt.contains("sk-ant-rawkey888"));
+            assert!(body_excerpt.contains("x-api-key: [REDACTED]"));
+            assert!(body_excerpt.contains("Bearer [REDACTED]"));
+        }
+        other => panic!("expected HttpStatus, got {other:?}"),
+    }
+
+    // 9C: Oversize SSE line (> MAX_SSE_LINE_BYTES) and oversize SSE body (> MAX_SSE_BODY_BYTES)
+    let ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"anth-bounds"),
+        compatibility_key: default_config().compatibility_key(),
+        now_unix_ms: 1_700_000_000_000,
+    };
+    let alloc = LogicalCallIdAllocator::default();
+
+    let mut oversize_line = String::with_capacity(MAX_SSE_LINE_BYTES + 32);
+    oversize_line.push_str("data: ");
+    oversize_line.extend(std::iter::repeat_n('z', MAX_SSE_LINE_BYTES + 1));
+    oversize_line.push_str("\n\n");
+    let (tx3, _rx3) = mpsc::channel(8);
+    let err_line = parse_messages_stream(oversize_line.as_bytes(), &ctx, &alloc, None, &tx3)
+        .await
+        .expect_err("oversize Anthropic SSE line must be rejected");
+    assert!(matches!(
+        err_line,
+        AnthropicError::MalformedResponse(ref m) if m.contains("line length")
+    ));
+
+    let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
+    let (tx4, _rx4) = mpsc::channel(8);
+    let err_body = parse_messages_stream(&oversize_body, &ctx, &alloc, None, &tx4)
+        .await
+        .expect_err("oversize Anthropic SSE body must be rejected");
+    assert!(matches!(
+        err_body,
+        AnthropicError::MalformedResponse(ref m) if m.contains("body length")
+    ));
+
+    // 9D: Mixed CRLF/LF/CR SSE stream parses cleanly without allocating `.replace()` copies.
+    let mixed_eol_sse = concat!(
+        "event: message_start\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_eol\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\r\n\r\n",
+        "event: content_block_start\r",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\r\r",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Lazy OK\"}}\n\n",
+        "event: message_delta\r\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\r\n\r\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let (tx5, _rx5) = mpsc::channel(16);
+    let res = parse_messages_stream(mixed_eol_sse.as_bytes(), &ctx, &alloc, None, &tx5)
+        .await
+        .expect("mixed EOL Anthropic SSE must succeed");
+    assert_eq!(res.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        res.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Lazy OK".to_owned(),
+        }]
+    );
 }
