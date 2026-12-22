@@ -1471,6 +1471,8 @@ async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         Vec::new(),
     );
 
+    let in_band_plan = plan.clone();
+
     // 9A: JSON HTTP 401 echoing `sk-ant-...` and `x-api-key: ...`
     let http_401_json = Ok(HttpBrokerResponse {
         status: 401,
@@ -1546,6 +1548,30 @@ async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         now_unix_ms: 1_700_000_000_000,
     };
     let alloc = LogicalCallIdAllocator::default();
+
+    // In-band error.
+    let event = json!({ "type": "error", "error": {
+        "type": format!("sk-in-type {}", "c ".repeat(200)),
+        "message": format!("bad sk-in-message {}", "m ".repeat(600))
+    }});
+    let error_sse = format!("event: error\ndata: {event}\n\n");
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(&error_sse))]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let (tx3, _rx3) = mpsc::channel(8);
+    match provider
+        .stream_turn_typed(in_band_plan, tx3)
+        .await
+        .expect_err("an in-band error must fail")
+    {
+        AnthropicError::ProviderResponseFailed { code, message } => {
+            let code = code.unwrap();
+            assert!(code.starts_with("[REDACTED] c"), "{code}");
+            assert!(code.len() <= 131, "{}", code.len());
+            assert!(message.starts_with("bad [REDACTED] m"), "{message}");
+            assert!(message.len() <= 515, "{}", message.len());
+        }
+        other => panic!("expected ProviderResponseFailed, got {other:?}"),
+    }
 
     let mut oversize_line = String::with_capacity(MAX_SSE_LINE_BYTES + 32);
     oversize_line.push_str("data: ");

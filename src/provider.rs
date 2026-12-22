@@ -269,17 +269,12 @@ fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
                     .get("type")
                     .or_else(|| err.get("code"))
                     .and_then(Value::as_str)
-                    .map(|raw_code| crate::error::scrub_and_truncate_excerpt(raw_code, 128));
+                    .map(crate::scrub::scrub_error_label);
                 if let Some(msg) = err.get("message").and_then(Value::as_str) {
-                    return (code, crate::error::scrub_and_truncate_excerpt(msg, 512));
+                    return (code, crate::scrub::scrub_error_message(msg));
                 }
             }
         }
     }
-    let slice = body.chunks(8 * 1024).next().unwrap_or_default();
-    let text = String::from_utf8_lossy(slice);
-    (
-        None,
-        crate::error::scrub_and_truncate_excerpt(text.trim(), 512),
-    )
+    (None, crate::scrub::scrub_raw_body_excerpt(body))
 }

@@ -1320,12 +1320,12 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
         .get("type")
         .or_else(|| val.get("code"))
         .and_then(Value::as_str)
-        .map(crate::error::scrub_credentials);
+        .map(crate::scrub::scrub_error_label);
     let message = val
         .get("message")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), crate::error::scrub_credentials);
+        .map_or_else(|| default_msg.to_owned(), crate::scrub::scrub_error_message);
     (code, message)
 }
 

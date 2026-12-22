@@ -32,6 +32,7 @@ pub mod error;
 pub mod parse;
 pub mod provider;
 pub mod replay;
+mod scrub;
 
 pub use cache::{
     BreakpointTarget, CacheBreakpointPlan, EncodedWireBlock, EncodedWireMessage,
