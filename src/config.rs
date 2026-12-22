@@ -327,9 +327,10 @@ impl AnthropicMessagesConfig {
             ));
         }
         if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err(AnthropicError::InvalidConfig(format!(
-                "endpoint_url `{url}` must start with https:// or http://"
-            )));
+            // The URL is not shown, because it can contain a password or a key.
+            return Err(AnthropicError::InvalidConfig(
+                "endpoint_url must start with https:// or http://".to_owned(),
+            ));
         }
         if self.model.trim().is_empty() {
             return Err(AnthropicError::InvalidConfig(

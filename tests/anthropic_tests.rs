@@ -2570,3 +2570,12 @@ async fn text_of_white_space_only_is_not_sent_back() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["text"], "Hi");
 }
+
+#[test]
+fn an_endpoint_error_does_not_show_the_endpoint() {
+    let mut config = default_config();
+    config.endpoint_url = "user:hunter2@llm.example.com".to_owned();
+    let message = config.validate().unwrap_err().to_string();
+    assert!(message.contains("must start with https://"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+}
