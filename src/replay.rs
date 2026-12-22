@@ -6,15 +6,15 @@
 //! [`serde_json::value::RawValue`]) so cryptographic signatures and verbatim
 //! `tool_changes` bytes are NEVER reformatted, key-reordered, or pretty-printed.
 
-use crate::error::AnthropicError;
+use std::{collections::BTreeMap, fmt, sync::RwLock};
+
 use oms_contracts::{
     BlobRef, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, TurnId,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
-use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::RwLock;
+
+use crate::error::AnthropicError;
 
 /// Immutable raw JSON value preserved byte-for-byte without parsing, reformatting,
 /// key reordering, or pretty-printing.

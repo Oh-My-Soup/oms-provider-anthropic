@@ -15,27 +15,31 @@
 //! - Ephemeral cache breakpoints are planned and applied via [`crate::cache`] respecting the
 //!   hard 4-breakpoint cap and ~20-block lookback window.
 
-use crate::cache::{
-    apply_cache_breakpoints, plan_cache_breakpoints, CacheBreakpointPlan, EncodedWireBlock,
-    EncodedWireMessage,
-};
-use crate::config::{
-    AnthropicCacheTtl, AnthropicMessagesConfig, COMPACTION_BETA, EXTENDED_CACHE_TTL_BETA,
-    INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA, PROVIDER_MODULE_ID,
-};
-use crate::error::{AnthropicError, MalformedCorrelationKind};
-use crate::replay::{
-    load_verified_payload, AnthropicNativeCompactionPayload, AnthropicSignedBlocksPayload,
-    ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock,
-};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
     LogicalCallId, MessageRole, PromptRegion, ProviderCallId, ProviderRequestPlan,
     ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use serde_json::{Value, json};
+
+use crate::{
+    cache::{
+        CacheBreakpointPlan, EncodedWireBlock, EncodedWireMessage, apply_cache_breakpoints,
+        plan_cache_breakpoints,
+    },
+    config::{
+        AnthropicCacheTtl, AnthropicMessagesConfig, COMPACTION_BETA, EXTENDED_CACHE_TTL_BETA,
+        INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA, PROVIDER_MODULE_ID,
+    },
+    error::{AnthropicError, MalformedCorrelationKind},
+    replay::{
+        AnthropicNativeCompactionPayload, AnthropicSignedBlocksPayload, ReplayPayloadStore,
+        VerbatimJson, VerbatimSignedBlock, load_verified_payload,
+    },
+};
 
 /// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
 /// inside [`ProviderRequestPlan::messages`].
@@ -187,11 +191,16 @@ pub fn compute_projection_digest(
         })
         .collect();
     prefix_receipts.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
         .into_iter()
@@ -278,7 +287,10 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
                 joined
             };
             if output.is_error {
-                (ensure_non_empty_error(content, "tool execution failed"), true)
+                (
+                    ensure_non_empty_error(content, "tool execution failed"),
+                    true,
+                )
             } else {
                 (content, false)
             }
@@ -305,7 +317,10 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
                 "retryable": retryable,
             }))
             .unwrap_or_else(|_| non_empty_msg.to_owned());
-            (ensure_non_empty_error(encoded, "tool execution failed"), true)
+            (
+                ensure_non_empty_error(encoded, "tool execution failed"),
+                true,
+            )
         }
         ToolOutcome::Denied {
             reason,
@@ -322,7 +337,10 @@ pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
                 "hard_denial": hard_denial,
             }))
             .unwrap_or_else(|_| non_empty.to_owned());
-            (ensure_non_empty_error(encoded, "tool execution denied"), true)
+            (
+                ensure_non_empty_error(encoded, "tool execution denied"),
+                true,
+            )
         }
         ToolOutcome::Cancelled {
             reason,
@@ -631,9 +649,8 @@ pub fn encode_messages_request_with_options(
                     let mut sorted = signed_blocks.clone();
                     sorted.sort_by_key(|b| b.block_index);
                     for sb in sorted {
-                        opening_verbatim.push(EncodedWireBlock::VerbatimNonCacheable(
-                            sb.raw_block_json,
-                        ));
+                        opening_verbatim
+                            .push(EncodedWireBlock::VerbatimNonCacheable(sb.raw_block_json));
                     }
                 }
 
@@ -1186,11 +1203,16 @@ fn collect_extra_contributions(
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
     ordered.sort_by(|a, b| {
-        (a.placement, a.ordering_key.as_str(), a.injection_id.as_str()).cmp(&(
-            b.placement,
-            b.ordering_key.as_str(),
-            b.injection_id.as_str(),
-        ))
+        (
+            a.placement,
+            a.ordering_key.as_str(),
+            a.injection_id.as_str(),
+        )
+            .cmp(&(
+                b.placement,
+                b.ordering_key.as_str(),
+                b.injection_id.as_str(),
+            ))
     });
 
     let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();

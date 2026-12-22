@@ -16,16 +16,20 @@
 //!    planner places breakpoints across `(system, tools, historical warm prefix / bridge,
 //!    continuation edge)` so warm prefixes stay reachable without ever exceeding 4 breakpoints.
 
-use crate::config::{
-    AnthropicCacheTtl, AnthropicMessagesConfig, CACHE_LOOKBACK_BLOCKS, MAX_CACHE_BREAKPOINTS,
-};
-use crate::replay::VerbatimJson;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use oms_contracts::{
     ContentBlock, ExecutionOwner, LogicalCallId, MessageRole, ProjectionConstraints,
     ProviderRequestPlan, ReplayMode, SpanRange,
 };
-use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use serde_json::{Value, json};
+
+use crate::{
+    config::{
+        AnthropicCacheTtl, AnthropicMessagesConfig, CACHE_LOOKBACK_BLOCKS, MAX_CACHE_BREAKPOINTS,
+    },
+    replay::VerbatimJson,
+};
 
 /// Wire-ready block inside an encoded Anthropic message.
 ///
@@ -280,12 +284,9 @@ pub fn plan_cache_breakpoints(
                     // Tail already reaches `hist`, but if total message history spans beyond
                     // 20 blocks from the message start, anchor the best warm checkpoint near
                     // `tail - CACHE_LOOKBACK_BLOCKS`; otherwise anchor `hist` as the warm prefix!
-                    let target_anchor = choose_checkpoint_within_lookback(
-                        messages,
-                        &last_cacheable_per_msg,
-                        tail,
-                    )
-                    .unwrap_or(hist);
+                    let target_anchor =
+                        choose_checkpoint_within_lookback(messages, &last_cacheable_per_msg, tail)
+                            .unwrap_or(hist);
                     if selected_positions.insert(target_anchor.flat_pos) {
                         selected_msg_cands.push(target_anchor);
                         warm_boundaries.insert(target_anchor.flat_pos);
@@ -372,7 +373,8 @@ fn choose_historical_warm_prefix(
     // 3. Otherwise, pick the latest warm checkpoint before `tail` whose distance to `tail`
     //    stays within or right at the ~20-block lookback boundary, falling back to the
     //    immediately preceding message's last cacheable block.
-    if let Some(within) = choose_checkpoint_within_lookback(messages, last_cacheable_per_msg, tail) {
+    if let Some(within) = choose_checkpoint_within_lookback(messages, last_cacheable_per_msg, tail)
+    {
         return Some(within);
     }
 
@@ -480,8 +482,10 @@ fn fill_additional_checkpoints(
                 let mut best_dist = u32::MAX;
 
                 for m_idx in left.message_index..=right.message_index {
-                    for cand_opt in [last_cacheable_per_msg[m_idx], first_cacheable_per_msg[m_idx]]
-                    {
+                    for cand_opt in [
+                        last_cacheable_per_msg[m_idx],
+                        first_cacheable_per_msg[m_idx],
+                    ] {
                         if let Some(cand) = cand_opt {
                             if cand.flat_pos > left.flat_pos
                                 && cand.flat_pos < right.flat_pos
@@ -517,8 +521,7 @@ fn fill_additional_checkpoints(
                     continue;
                 }
                 if let Some(cand) = last_cacheable_per_msg[m_idx] {
-                    if cand.flat_pos < earliest_pos
-                        && !selected_positions.contains(&cand.flat_pos)
+                    if cand.flat_pos < earliest_pos && !selected_positions.contains(&cand.flat_pos)
                     {
                         earlier_boundary = Some(cand);
                         break;

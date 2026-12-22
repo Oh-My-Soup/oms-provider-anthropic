@@ -3,6 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
@@ -15,19 +20,18 @@ use oms_contracts::{
     ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_anthropic::{
-    encode_messages_request_with_options, encode_tool_outcome, parse_messages_stream,
-    AnthropicAuthMode, AnthropicCacheTtl, AnthropicError, AnthropicMessagesConfig,
-    AnthropicMessagesProvider, AnthropicThinkingConfig, AtomicEpochProvider, EncodeOptions,
-    EpochSnapshot, FixedClock, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
-    MalformedCorrelationKind, ParseContext, ReplayPayloadStore, ANTHROPIC_MESSAGES_API_FAMILY,
-    CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
-    DEFAULT_ANTHROPIC_VERSION, EXTENDED_CACHE_TTL_BETA, INTERLEAVED_THINKING_BETA,
-    MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, PROVIDER_MODULE_ID,
+    ANTHROPIC_MESSAGES_API_FAMILY, AnthropicAuthMode, AnthropicCacheTtl, AnthropicError,
+    AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicThinkingConfig,
+    AtomicEpochProvider, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA,
+    DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, DEFAULT_ANTHROPIC_VERSION, EXTENDED_CACHE_TTL_BETA,
+    EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA,
+    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES,
+    MAX_SSE_LINE_BYTES, MalformedCorrelationKind, PROVIDER_MODULE_ID, ParseContext,
+    ReplayPayloadStore, encode_messages_request_with_options, encode_tool_outcome,
+    parse_messages_stream,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 // ============================================================================
@@ -225,7 +229,8 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
     let rich_sig_part1 = "EqoBCkYIAxgCIkBRICH_SIG_PART1_";
     let rich_sig_part2 = "PART2_VERBATIM==";
     let rich_sig_full = format!("{rich_sig_part1}{rich_sig_part2}");
-    let redacted_raw = r#"{"type":"redacted_thinking","data":"EmwK_OPAQUE_REDACTED_PAYLOAD_XYZ=="}"#;
+    let redacted_raw =
+        r#"{"type":"redacted_thinking","data":"EmwK_OPAQUE_REDACTED_PAYLOAD_XYZ=="}"#;
 
     let sse_turn1 = format!(
         concat!(
@@ -300,7 +305,10 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
         "data: {\"type\":\"message_stop\"}\n\n"
     );
 
-    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(&sse_turn1), sse_ok(sse_turn2)]));
+    let broker = Arc::new(MockHttpBroker::new(vec![
+        sse_ok(&sse_turn1),
+        sse_ok(sse_turn2),
+    ]));
     let clock = Arc::new(FixedClock::new(1_700_000_200_000));
     let provider = AnthropicMessagesProvider::new(default_config(), broker.clone())
         .unwrap()
@@ -387,7 +395,13 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
                     text: "Check Cargo.toml".to_owned(),
                 }],
             ),
-            msg(2, Some(1), 1, MessageRole::Assistant, result1.assistant_content),
+            msg(
+                2,
+                Some(1),
+                1,
+                MessageRole::Assistant,
+                result1.assistant_content,
+            ),
             msg(
                 3,
                 Some(2),
@@ -437,9 +451,8 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
     let turn2_raw_body = std::str::from_utf8(&captured[1].body).unwrap();
 
     // Exact byte-for-byte signed blocks must appear verbatim in Turn 2's HTTP request body!
-    let expected_empty_thinking = format!(
-        "{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"{empty_sig}\"}}"
-    );
+    let expected_empty_thinking =
+        format!("{{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"{empty_sig}\"}}");
     let expected_rich_thinking = format!(
         "{{\"type\":\"thinking\",\"thinking\":\"Inspecting Cargo.toml.\",\"signature\":\"{rich_sig_full}\"}}"
     );
@@ -612,10 +625,12 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
     assert_eq!(msg_bps[1].1, 23);
 
     // 3. Extended 1h cache TTL emitted both `ttl: "1h"` and the beta header token.
-    assert!(encoded
-        .required_betas
-        .iter()
-        .any(|b| b == EXTENDED_CACHE_TTL_BETA));
+    assert!(
+        encoded
+            .required_betas
+            .iter()
+            .any(|b| b == EXTENDED_CACHE_TTL_BETA)
+    );
     assert_eq!(
         encoded.body["system"][0]["cache_control"],
         json!({ "type": "ephemeral", "ttl": "1h" })
@@ -635,10 +650,12 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
     assert_eq!(constraints.cacheable_block_positions.len(), 60);
     assert!(constraints.warm_prefix_boundaries.contains(&msg_bps[0].2));
     assert!(constraints.warm_prefix_boundaries.contains(&msg_bps[1].2));
-    assert!(constraints
-        .atomic_exchange_groups
-        .iter()
-        .any(|g| g == &vec![assistant_batch_entry, tool_batch_entry]));
+    assert!(
+        constraints
+            .atomic_exchange_groups
+            .iter()
+            .any(|g| g == &vec![assistant_batch_entry, tool_batch_entry])
+    );
 }
 
 // ============================================================================
@@ -720,7 +737,10 @@ async fn test_3_signed_compaction_verbatim_tool_changes_and_foreign_attachment_i
             model_compat_class: "openai-responses-v1".to_owned(),
             encoding_rev: "responses-v1".to_owned(),
         },
-        payload_ref: BlobRef::new("blob:sha256:0000000000000000000000000000000000000000000000000000000000000000").unwrap(),
+        payload_ref: BlobRef::new(
+            "blob:sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap(),
         replay_mode: ReplayMode::SignedBlock,
     };
 
@@ -1038,9 +1058,10 @@ async fn test_5_b4_duplicate_and_missing_tool_use_id_rejected_before_execution()
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!events1
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events1.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 
     // Missing/whitespace ID rejection
     let (tx2, rx2) = mpsc::channel(32);
@@ -1064,9 +1085,10 @@ async fn test_5_b4_duplicate_and_missing_tool_use_id_rejected_before_execution()
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!events2
-        .iter()
-        .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_))));
+    assert!(!events2.iter().any(|e| matches!(
+        e,
+        ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+    )));
 }
 
 // ============================================================================
@@ -1149,7 +1171,10 @@ async fn test_6_brokered_auth_redirect_policy_and_manifest_validation() {
     );
 
     let (tx1, _rx1) = mpsc::channel(16);
-    api_key_provider.stream_turn(plan.clone(), tx1).await.unwrap();
+    api_key_provider
+        .stream_turn(plan.clone(), tx1)
+        .await
+        .unwrap();
 
     // Also test OAuth bearer mode (`authorization` + `"Bearer "`).
     let oauth_cfg = default_config()
@@ -1179,11 +1204,13 @@ async fn test_6_brokered_auth_redirect_policy_and_manifest_validation() {
         req_key.headers.get("anthropic-version").map(String::as_str),
         Some(DEFAULT_ANTHROPIC_VERSION)
     );
-    assert!(req_key
-        .headers
-        .get("anthropic-beta")
-        .unwrap()
-        .contains(INTERLEAVED_THINKING_BETA));
+    assert!(
+        req_key
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .contains(INTERLEAVED_THINKING_BETA)
+    );
     assert!(!req_key.headers.contains_key("x-api-key"));
     assert!(!req_key.headers.contains_key("authorization"));
     assert_eq!(req_key.lease_epoch, LeaseEpoch::new(7));
@@ -1197,11 +1224,13 @@ async fn test_6_brokered_auth_redirect_policy_and_manifest_validation() {
         Some("authorization")
     );
     assert_eq!(req_oauth.credential_prefix.as_deref(), Some("Bearer "));
-    assert!(req_oauth
-        .headers
-        .get("anthropic-beta")
-        .unwrap()
-        .contains(COMPACTION_BETA));
+    assert!(
+        req_oauth
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .contains(COMPACTION_BETA)
+    );
     assert!(!req_oauth.headers.contains_key("authorization"));
 }
 
@@ -1270,8 +1299,9 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
     let http_429 = Ok(HttpBrokerResponse {
         status: 429,
         headers: BTreeMap::new(),
-        body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}"#
-            .to_vec(),
+        body:
+            br#"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}"#
+                .to_vec(),
         final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
         redirect_count: 0,
     });

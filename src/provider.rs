@@ -2,18 +2,8 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use crate::cache::compute_projection_constraints;
-use crate::config::{
-    AnthropicMessagesConfig, Clock, EpochProvider, LogicalCallIdAllocator, StaticEpochProvider,
-    SystemClock, PROVIDER_MODULE_ID,
-};
-use crate::encode::{
-    encode_messages_request_with_options, ContributionResolver, EncodeOptions,
-    EncodedMessagesRequest,
-};
-use crate::error::AnthropicError;
-use crate::parse::{is_sse_response, parse_messages_body, parse_messages_stream, ParseContext};
-use crate::replay::{InMemoryReplayPayloadStore, ReplayPayloadStore};
+use std::{collections::BTreeMap, sync::Arc};
+
 use async_trait::async_trait;
 use oms_contracts::{
     HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
@@ -21,9 +11,22 @@ use oms_contracts::{
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use tokio::sync::mpsc;
+
+use crate::{
+    cache::compute_projection_constraints,
+    config::{
+        AnthropicMessagesConfig, Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
+        StaticEpochProvider, SystemClock,
+    },
+    encode::{
+        ContributionResolver, EncodeOptions, EncodedMessagesRequest,
+        encode_messages_request_with_options,
+    },
+    error::AnthropicError,
+    parse::{ParseContext, is_sse_response, parse_messages_body, parse_messages_stream},
+    replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
+};
 
 /// Anthropic Messages API provider (OMS v2 Slot 1).
 ///

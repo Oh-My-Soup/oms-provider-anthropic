@@ -2,25 +2,30 @@
 //! verbatim signed/compaction replay capture, refusal isolation, and RFC-0001 B4
 //! native `tool_use.id` correlation enforcement.
 
-use crate::config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID};
-use crate::error::{AnthropicError, MalformedCorrelationKind};
-use crate::replay::{
-    store_verified_payload, AnthropicCallCorrelation, AnthropicCorrelationPayload,
-    AnthropicNativeCompactionPayload, AnthropicSignedBlockKind, AnthropicSignedBlocksPayload,
-    ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock,
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
 };
+
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId, ProviderCallId,
-    ProviderEvent, ProviderFinishReason, ProviderTurnResult, ReplayAttachment,
-    ReplayCompatibilityKey, ReplayMode, TokenUsage, ToolCallSpec, TurnId,
-    PROVIDER_ATTACHMENT_VERSION,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
+    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
+    ToolCallSpec, TurnId,
 };
 use serde::Deserialize;
-use serde_json::value::RawValue;
-use serde_json::{json, Value};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{Value, json, value::RawValue};
 use tokio::sync::mpsc;
+
+use crate::{
+    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    error::{AnthropicError, MalformedCorrelationKind},
+    replay::{
+        AnthropicCallCorrelation, AnthropicCorrelationPayload, AnthropicNativeCompactionPayload,
+        AnthropicSignedBlockKind, AnthropicSignedBlocksPayload, ReplayPayloadStore, VerbatimJson,
+        VerbatimSignedBlock, store_verified_payload,
+    },
+};
 
 /// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
 pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -490,7 +495,9 @@ async fn process_sse_frame(
                     }) = acc.blocks.get_mut(&index)
                     {
                         if *signature_delta_started {
-                            signature.get_or_insert_with(String::new).push_str(sig_piece);
+                            signature
+                                .get_or_insert_with(String::new)
+                                .push_str(sig_piece);
                         } else {
                             // First signature_delta replaces any fallback block-start placeholder.
                             *signature = Some(sig_piece.to_owned());
@@ -597,9 +604,7 @@ pub async fn parse_messages_body(
 
     let mut acc = StreamAccumulator {
         seen_any_event: true,
-        response_id: env
-            .id
-            .filter(|s| !s.trim().is_empty()),
+        response_id: env.id.filter(|s| !s.trim().is_empty()),
         stop_reason: env.stop_reason,
         stop_details: env.stop_details,
         ..StreamAccumulator::default()
@@ -752,10 +757,7 @@ async fn ingest_content_block(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let initial_input = parsed
-                .get("input")
-                .filter(|v| !v.is_null())
-                .cloned();
+            let initial_input = parsed.get("input").filter(|v| !v.is_null()).cloned();
             acc.blocks.insert(
                 index,
                 BlockState::ToolUse(PendingToolUse {
@@ -1019,7 +1021,11 @@ async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(event_tx, ProviderEvent::ReplayAttachmentProduced(att.clone())).await?;
+        send_event(
+            event_tx,
+            ProviderEvent::ReplayAttachmentProduced(att.clone()),
+        )
+        .await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.stop_reason.as_deref());
