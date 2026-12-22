@@ -257,30 +257,6 @@ pub fn encode_messages_request_with_options(
         }
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
-                // If a compatible NativeCompaction attachment is anchored to this message
-                // (e.g. compaction summary turn stored with user/developer role), emit the
-                // verbatim compaction block as an assistant message cleanly.
-                if let Some(compactions) = resolved_replay.compactions_by_msg_idx.get(&idx) {
-                    let blocks: Vec<EncodedWireBlock> = compactions
-                        .iter()
-                        .map(|compaction| {
-                            EncodedWireBlock::VerbatimNonCacheable(
-                                compaction.raw_compaction_block_json.clone(),
-                            )
-                        })
-                        .collect();
-                    if !blocks.is_empty() {
-                        wire_messages.push(EncodedWireMessage {
-                            role: "assistant",
-                            content: blocks,
-                            source_entries: vec![msg.entry_id],
-                            is_exchange_boundary: true,
-                        });
-                    }
-                    idx += 1;
-                    continue;
-                }
-
                 let mut blocks: Vec<EncodedWireBlock> = Vec::new();
                 let mut inline_results: Vec<&ToolResultBlock> = Vec::new();
 
