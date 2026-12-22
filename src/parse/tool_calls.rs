@@ -16,7 +16,8 @@ pub(super) fn resolve_tool_use_input(tu: &PendingToolUse) -> Result<Value, Anthr
         serde_json::from_str(trimmed).map_err(|error| {
             AnthropicError::MalformedResponse(format!(
                 "invalid JSON input for tool_use `{}` ({}): {error}",
-                tu.tool_name, tu.logical_call_id
+                scrub_error_label(&tu.tool_name),
+                tu.logical_call_id
             ))
         })
     } else if let Some(ref initial) = tu.initial_input {

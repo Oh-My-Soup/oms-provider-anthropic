@@ -186,9 +186,15 @@ async fn process_sse_frame(
                         "malformed content_block_start frame: {error}"
                     ))
                 })?;
-            let index = env
-                .index
-                .unwrap_or_else(|| acc.blocks.keys().next_back().map_or(0, |last| last + 1));
+            let next_index = match acc.blocks.keys().next_back() {
+                Some(last) => last.checked_add(1),
+                None => Some(0),
+            };
+            let index = env.index.or(next_index).ok_or_else(|| {
+                AnthropicError::MalformedResponse(
+                    "content_block_start has no index and follows the highest one".to_owned(),
+                )
+            })?;
             let Some(raw_block_box) = env.content_block else {
                 return Err(AnthropicError::MalformedResponse(
                     "content_block_start missing content_block".to_owned(),

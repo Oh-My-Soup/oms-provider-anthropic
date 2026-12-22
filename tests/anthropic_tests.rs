@@ -2508,3 +2508,39 @@ async fn a_reply_that_fills_the_context_window_is_reported_as_cut_off() {
         assert_eq!(reply.finish_reason, expected, "{stop_reason}");
     }
 }
+
+#[tokio::test]
+async fn hostile_blocks_give_a_short_error() {
+    let long_name = "n".repeat(4_096);
+    let start = |index: Option<u64>, block: Value| {
+        let mut frame = json!({ "type": "content_block_start", "content_block": block });
+        if let Some(index) = index {
+            frame["index"] = index.into();
+        }
+        frame
+    };
+    let text = json!({ "type": "text", "text": "a" });
+    let call = json!({ "type": "tool_use", "id": "toolu_1", "name": long_name, "input": {} });
+    for (frames, expected) in [
+        (
+            vec![start(Some(u64::MAX), text.clone()), start(None, text)],
+            "has no index",
+        ),
+        (
+            vec![
+                start(Some(0), call),
+                json!({ "type": "content_block_delta", "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": "{]" } }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({ "type": "message_stop" }),
+            ],
+            "invalid JSON input",
+        ),
+    ] {
+        let chunks = vec![Ok(sse_body(&frames).into_bytes())];
+        let (result, _) = run_chunks(200, Some("text/event-stream"), chunks).await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.len() < 512, "{error}");
+    }
+}
