@@ -11,7 +11,7 @@
 //! - **20-Block Lookback & 4-Breakpoint Cache Planner (`cache.rs`)**: Counts provider-visible
 //!   content blocks separately from tokens, places at most 4 ephemeral `cache_control`
 //!   breakpoints across `(system, tools, historical warm prefix / bridge, continuation edge)`,
-//!   and reports exact [`oms_contracts::ProjectionConstraints`].
+//!   and reports exact [`oms_contracts::ProjectionConstraints`] (`projection_constraints.rs`).
 //! - **Verbatim Signed Thinking, Redacted Thinking & Signed Compaction (`replay.rs`, `encode.rs`,
 //!   `parse.rs`)**: Preserves signed `thinking` (even when visible thinking text is empty!),
 //!   `redacted_thinking`, and signed `compaction` + verbatim `tool_changes` byte-for-byte via
@@ -30,14 +30,13 @@ pub mod config;
 pub mod encode;
 pub mod error;
 pub mod parse;
+pub mod projection_constraints;
 pub mod provider;
 pub mod replay;
-mod scrub;
 
 pub use cache::{
     BreakpointTarget, CacheBreakpointPlan, EncodedWireBlock, EncodedWireMessage,
-    apply_cache_breakpoints, cache_control_value, compute_projection_constraints,
-    is_cacheable_json_block, plan_cache_breakpoints,
+    apply_cache_breakpoints, cache_control_value, is_cacheable_json_block, plan_cache_breakpoints,
 };
 pub use config::{
     ANTHROPIC_MESSAGES_API_FAMILY, AnthropicAuthMode, AnthropicCacheTtl, AnthropicMessagesConfig,
@@ -58,6 +57,7 @@ pub use parse::{
     MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, ParseContext, is_sse_response, parse_messages_body,
     parse_messages_stream,
 };
+pub use projection_constraints::compute_projection_constraints;
 pub use provider::AnthropicMessagesProvider;
 pub use replay::{
     AnthropicCallCorrelation, AnthropicCorrelationPayload, AnthropicNativeCompactionPayload,

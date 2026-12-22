@@ -10,11 +10,9 @@ use oms_contracts::{
     ProviderTurnResult,
 };
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::{
-    cache::compute_projection_constraints,
     config::{
         AnthropicMessagesConfig, Clock, EpochProvider, LogicalCallIdAllocator, PROVIDER_MODULE_ID,
         StaticEpochProvider, SystemClock,
@@ -23,8 +21,9 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedMessagesRequest,
         encode_messages_request_with_options,
     },
-    error::AnthropicError,
+    error::{AnthropicError, ERROR_FORMAT},
     parse::{ParseContext, is_sse_response, parse_messages_body, parse_messages_stream},
+    projection_constraints::compute_projection_constraints,
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
 
@@ -197,7 +196,7 @@ impl AnthropicMessagesProvider {
             .map_err(AnthropicError::Broker)?;
 
         if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = parse_http_error_excerpt(&http_resp.body);
+            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
             return Err(AnthropicError::HttpStatus {
                 status: http_resp.status,
                 provider_code,
@@ -258,23 +257,4 @@ impl Provider for AnthropicMessagesProvider {
             .await
             .map_err(SdkError::from)
     }
-}
-
-fn parse_http_error_excerpt(body: &[u8]) -> (Option<String>, String) {
-    const MAX_JSON_ERROR_BYTES: usize = 256 * 1024;
-    if body.len() <= MAX_JSON_ERROR_BYTES {
-        if let Ok(val) = serde_json::from_slice::<Value>(body) {
-            if let Some(err) = val.get("error") {
-                let code = err
-                    .get("type")
-                    .or_else(|| err.get("code"))
-                    .and_then(Value::as_str)
-                    .map(crate::scrub::scrub_error_label);
-                if let Some(msg) = err.get("message").and_then(Value::as_str) {
-                    return (code, crate::scrub::scrub_error_message(msg));
-                }
-            }
-        }
-    }
-    (None, crate::scrub::scrub_raw_body_excerpt(body))
 }

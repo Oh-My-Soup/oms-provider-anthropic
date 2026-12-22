@@ -2,10 +2,7 @@
 //! verbatim signed/compaction replay capture, refusal isolation, and RFC-0001 B4
 //! native `tool_use.id` correlation enforcement.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap},
-};
+use std::collections::BTreeMap;
 
 use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
@@ -13,25 +10,24 @@ use oms_contracts::{
     ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
     ToolCallSpec, TurnId,
 };
+pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
+use oms_provider_support::{
+    NativeCall, NativeCallIdFault, SseBodyError, check_native_call_ids, read_sse_body,
+    scrub_error_label,
+};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::mpsc;
 
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
-    error::{AnthropicError, MalformedCorrelationKind},
+    error::{AnthropicError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::{
         AnthropicCallCorrelation, AnthropicCorrelationPayload, AnthropicNativeCompactionPayload,
         AnthropicSignedBlockKind, AnthropicSignedBlocksPayload, ReplayPayloadStore, VerbatimJson,
         VerbatimSignedBlock, store_verified_payload,
     },
 };
-
-/// Hard upper bound on a single SSE/JSON response body (32 MiB) to prevent memory exhaustion.
-pub const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
-
-/// Hard upper bound on a single SSE line or accumulated SSE frame payload (4 MiB).
-pub const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,25 +37,6 @@ pub struct ParseContext {
     pub base_projection_digest: ContentDigest,
     pub compatibility_key: ReplayCompatibilityKey,
     pub now_unix_ms: u64,
-}
-
-/// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
-/// versus non-streaming JSON fallback.
-pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("content-type") {
-            let lower = value.to_ascii_lowercase();
-            if lower.contains("text/event-stream") {
-                return true;
-            }
-            if lower.contains("application/json") {
-                return false;
-            }
-        }
-    }
-    let rest = body.trim_ascii_start();
-    !rest.starts_with(b"{")
-        && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
 
 #[derive(Debug, Clone)]
@@ -242,81 +219,24 @@ pub async fn parse_messages_stream(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AnthropicError> {
-    if sse_bytes.len() > MAX_SSE_BODY_BYTES {
-        return Err(AnthropicError::MalformedResponse(format!(
-            "Anthropic SSE body length {} exceeds maximum allowed {} bytes",
-            sse_bytes.len(),
-            MAX_SSE_BODY_BYTES
-        )));
-    }
-
-    let text = std::str::from_utf8(sse_bytes).map_err(|error| {
-        AnthropicError::MalformedResponse(format!("SSE body is not valid UTF-8: {error}"))
-    })?;
-
+    let sse_error =
+        |error: SseBodyError| AnthropicError::MalformedResponse(error.describe("Anthropic"));
     let mut acc = StreamAccumulator::default();
 
-    let mut current_event: Option<&str> = None;
-    let mut current_data_lines: Vec<&str> = Vec::new();
-    let mut current_frame_bytes: usize = 0;
-
-    for line in text.lines().flat_map(|segment| segment.split('\r')) {
-        if line.len() > MAX_SSE_LINE_BYTES {
-            return Err(AnthropicError::MalformedResponse(format!(
-                "Anthropic SSE line length {} exceeds maximum allowed {} bytes",
-                line.len(),
-                MAX_SSE_LINE_BYTES
-            )));
-        }
-        if line.is_empty() {
-            if !current_data_lines.is_empty() || current_event.is_some() {
-                current_frame_bytes = 0;
-                let done = process_sse_frame(
-                    current_event.take(),
-                    &current_data_lines,
-                    &mut acc,
-                    ctx,
-                    id_alloc,
-                    event_tx,
-                )
-                .await?;
-                current_data_lines.clear();
-                if done {
-                    break;
-                }
-            }
-            continue;
-        }
-        if line.starts_with(':') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("event:") {
-            current_event = Some(rest.strip_prefix(' ').unwrap_or(rest).trim());
-        } else if let Some(rest) = line.strip_prefix("data:") {
-            let data = rest.strip_prefix(' ').unwrap_or(rest);
-            let added = data
-                .len()
-                .saturating_add(usize::from(!current_data_lines.is_empty()));
-            current_frame_bytes = current_frame_bytes.saturating_add(added);
-            if current_frame_bytes > MAX_SSE_LINE_BYTES {
-                return Err(AnthropicError::MalformedResponse(format!(
-                    "Anthropic SSE frame data length {current_frame_bytes} exceeds maximum allowed {MAX_SSE_LINE_BYTES} bytes"
-                )));
-            }
-            current_data_lines.push(data);
-        }
-    }
-
-    if !current_data_lines.is_empty() || current_event.is_some() {
-        let _ = process_sse_frame(
-            current_event.take(),
-            &current_data_lines,
+    for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
+        let frame = frame.map_err(sse_error)?;
+        let done = process_sse_frame(
+            frame.event.as_deref(),
+            &frame.data,
             &mut acc,
             ctx,
             id_alloc,
             event_tx,
         )
         .await?;
+        if done {
+            break;
+        }
     }
 
     if !acc.seen_any_event {
@@ -330,21 +250,13 @@ pub async fn parse_messages_stream(
 
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
-    data_lines: &[&str],
+    data: &str,
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<bool, AnthropicError> {
-    if data_lines.is_empty() {
-        return Ok(false);
-    }
-    let raw_data: Cow<'_, str> = if let &[line] = data_lines {
-        Cow::Borrowed(line)
-    } else {
-        Cow::Owned(data_lines.join("\n"))
-    };
-    let trimmed = raw_data.trim();
+    let trimmed = data.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -566,7 +478,8 @@ async fn process_sse_frame(
 
         "error" => {
             let err_obj = payload.get("error").unwrap_or(&payload);
-            let (code, message) = extract_error_fields(Some(err_obj), "Anthropic SSE stream error");
+            let (code, message) =
+                ERROR_FORMAT.read_error(Some(err_obj), "Anthropic SSE stream error");
             return Err(AnthropicError::ProviderResponseFailed { code, message });
         }
 
@@ -599,7 +512,7 @@ pub async fn parse_messages_body(
     })?;
 
     if env.r#type.as_deref() == Some("error") || (env.error.is_some() && env.content.is_none()) {
-        let (code, message) = extract_error_fields(env.error.as_ref(), "Anthropic API error");
+        let (code, message) = ERROR_FORMAT.read_error(env.error.as_ref(), "Anthropic API error");
         return Err(AnthropicError::ProviderResponseFailed { code, message });
     }
 
@@ -943,14 +856,15 @@ async fn finalize_turn(
                         native_call_id: None,
                         detail: format!(
                             "host tool_use `{}` ({}) missing native id",
-                            tu.tool_name, tu.logical_call_id
+                            scrub_error_label(&tu.tool_name),
+                            tu.logical_call_id
                         ),
                     })?;
                 let provider_call_id = ProviderCallId::new(native_id_str).map_err(|error| {
                     AnthropicError::MalformedNativeCorrelation {
                         kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
                         logical_call_ids: vec![tu.logical_call_id],
-                        native_call_id: Some(native_id_str.to_owned()),
+                        native_call_id: Some(scrub_error_label(native_id_str)),
                         detail: format!("invalid native tool_use.id: {error}"),
                     }
                 })?;
@@ -1077,71 +991,55 @@ fn resolve_tool_use_input(tu: &PendingToolUse) -> Result<Value, AnthropicError> 
 
 /// Strictly enforce RFC-0001 B4 on all host-owned `tool_use` blocks in the batch.
 fn validate_tool_use_batch(blocks: &BTreeMap<usize, BlockState>) -> Result<(), AnthropicError> {
-    let mut id_order: Vec<String> = Vec::new();
-    let mut logical_ids_by_native: HashMap<String, Vec<LogicalCallId>> = HashMap::new();
-
-    for state in blocks.values() {
-        let BlockState::ToolUse(tu) = state else {
-            continue;
-        };
-
-        let trimmed_opt = tu
-            .raw_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
-
-        let Some(native_id) = trimmed_opt else {
-            return Err(AnthropicError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-                logical_call_ids: vec![tu.logical_call_id],
-                native_call_id: None,
+    let calls = blocks.values().filter_map(|state| match state {
+        BlockState::ToolUse(tu) => Some(NativeCall {
+            logical_call_id: tu.logical_call_id,
+            native_call_id: tu.raw_id.as_deref(),
+            tool_name: &tu.tool_name,
+        }),
+        _ => None,
+    });
+    check_native_call_ids(calls).map_err(|fault| match fault {
+        NativeCallIdFault::MissingOrEmpty { call } => AnthropicError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
+            logical_call_ids: vec![call.logical_call_id],
+            native_call_id: None,
+            detail: format!(
+                "host-owned tool_use `{}` assigned {} has missing or empty native id; batch rejected before execution",
+                scrub_error_label(call.tool_name),
+                call.logical_call_id
+            ),
+        },
+        NativeCallIdFault::Invalid {
+            call,
+            native_call_id,
+            error,
+        } => AnthropicError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
+            logical_call_ids: vec![call.logical_call_id],
+            native_call_id: Some(scrub_error_label(native_call_id)),
+            detail: format!(
+                "host-owned tool_use `{}` assigned {} has invalid native id: {error}",
+                scrub_error_label(call.tool_name),
+                call.logical_call_id
+            ),
+        },
+        NativeCallIdFault::Duplicate {
+            native_call_id,
+            logical_call_ids,
+        } => {
+            let native_call_id = scrub_error_label(native_call_id);
+            AnthropicError::MalformedNativeCorrelation {
+                kind: MalformedCorrelationKind::DuplicateToolUseId,
                 detail: format!(
-                    "host-owned tool_use `{}` assigned {} has missing or empty native id; batch rejected before execution",
-                    tu.tool_name, tu.logical_call_id
+                    "duplicate native tool_use.id `{native_call_id}` across {} host-owned tool calls ({logical_call_ids:?}); batch rejected before execution",
+                    logical_call_ids.len()
                 ),
-            });
-        };
-
-        if let Err(err) = ProviderCallId::new(native_id) {
-            return Err(AnthropicError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-                logical_call_ids: vec![tu.logical_call_id],
-                native_call_id: Some(native_id.to_owned()),
-                detail: format!(
-                    "host-owned tool_use `{}` assigned {} has invalid native id: {err}",
-                    tu.tool_name, tu.logical_call_id
-                ),
-            });
-        }
-
-        let entry = logical_ids_by_native
-            .entry(native_id.to_owned())
-            .or_insert_with(|| {
-                id_order.push(native_id.to_owned());
-                Vec::new()
-            });
-        entry.push(tu.logical_call_id);
-    }
-
-    for native_id in id_order {
-        if let Some(logical_ids) = logical_ids_by_native.get(&native_id) {
-            if logical_ids.len() > 1 {
-                return Err(AnthropicError::MalformedNativeCorrelation {
-                    kind: MalformedCorrelationKind::DuplicateToolUseId,
-                    logical_call_ids: logical_ids.clone(),
-                    native_call_id: Some(native_id.clone()),
-                    detail: format!(
-                        "duplicate native tool_use.id `{native_id}` across {} host-owned tool calls ({:?}); batch rejected before execution",
-                        logical_ids.len(),
-                        logical_ids
-                    ),
-                });
+                logical_call_ids,
+                native_call_id: Some(native_call_id),
             }
         }
-    }
-
-    Ok(())
+    })
 }
 
 fn build_replay_attachments(
@@ -1310,23 +1208,6 @@ fn determine_finish_reason(
         }
         Some(_) => ProviderFinishReason::Stop,
     }
-}
-
-fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<String>, String) {
-    let Some(val) = err_val else {
-        return (None, default_msg.to_owned());
-    };
-    let code = val
-        .get("type")
-        .or_else(|| val.get("code"))
-        .and_then(Value::as_str)
-        .map(crate::scrub::scrub_error_label);
-    let message = val
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map_or_else(|| default_msg.to_owned(), crate::scrub::scrub_error_message);
-    (code, message)
 }
 
 async fn ensure_acknowledged(

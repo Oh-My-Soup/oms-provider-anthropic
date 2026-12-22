@@ -6,10 +6,11 @@
 //! [`serde_json::value::RawValue`]) so cryptographic signatures and verbatim
 //! `tool_changes` bytes are NEVER reformatted, key-reordered, or pretty-printed.
 
-use std::{collections::BTreeMap, fmt, sync::RwLock};
+use std::fmt;
 
-use oms_contracts::{
-    BlobRef, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, TurnId,
+use oms_contracts::{ExecutionOwner, LogicalCallId, ProviderCallId, TurnId};
+pub use oms_provider_support::{
+    InMemoryReplayPayloadStore, ReplayPayloadStore, load_verified_payload, store_verified_payload,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -78,92 +79,6 @@ impl<'de> Deserialize<'de> for VerbatimJson {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
         Ok(Self(raw))
     }
-}
-
-/// Content-addressed blob store used to persist and resolve immutable
-/// [`oms_contracts::ReplayAttachment`] payloads referenced by [`BlobRef`].
-pub trait ReplayPayloadStore: Send + Sync {
-    /// Persist immutable raw payload bytes under `blob_ref`.
-    fn store_bytes(&self, blob_ref: BlobRef, bytes: Vec<u8>);
-
-    /// Load immutable raw payload bytes for `blob_ref`, if present.
-    fn load_bytes(&self, blob_ref: &BlobRef) -> Option<Vec<u8>>;
-}
-
-/// Thread-safe in-memory [`ReplayPayloadStore`] keyed by content-addressed [`BlobRef`].
-#[derive(Debug, Default)]
-pub struct InMemoryReplayPayloadStore {
-    blobs: RwLock<BTreeMap<BlobRef, Vec<u8>>>,
-}
-
-impl InMemoryReplayPayloadStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn len(&self) -> usize {
-        self.blobs.read().map_or(0, |blobs| blobs.len())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn contains(&self, blob_ref: &BlobRef) -> bool {
-        self.blobs
-            .read()
-            .is_ok_and(|blobs| blobs.contains_key(blob_ref))
-    }
-}
-
-impl ReplayPayloadStore for InMemoryReplayPayloadStore {
-    fn store_bytes(&self, blob_ref: BlobRef, bytes: Vec<u8>) {
-        if let Ok(mut guard) = self.blobs.write() {
-            guard.insert(blob_ref, bytes);
-        }
-    }
-
-    fn load_bytes(&self, blob_ref: &BlobRef) -> Option<Vec<u8>> {
-        self.blobs
-            .read()
-            .ok()
-            .and_then(|blobs| blobs.get(blob_ref).cloned())
-    }
-}
-
-/// Content-address raw payload bytes with SHA-256 (`blob:sha256:<hex>`) and persist them
-/// in `store` (if provided).
-pub fn store_verified_payload(
-    store: Option<&dyn ReplayPayloadStore>,
-    bytes: Vec<u8>,
-) -> Result<BlobRef, AnthropicError> {
-    let digest = ContentDigest::sha256_of(&bytes);
-    let blob_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
-    if let Some(payload_store) = store {
-        payload_store.store_bytes(blob_ref.clone(), bytes);
-    }
-    Ok(blob_ref)
-}
-
-/// Load raw payload bytes from `store` and verify SHA-256 integrity whenever `blob_ref`
-/// carries a `blob:sha256:<hex>` content digest.
-pub fn load_verified_payload(
-    store: &dyn ReplayPayloadStore,
-    blob_ref: &BlobRef,
-) -> Result<Option<Vec<u8>>, AnthropicError> {
-    let Some(bytes) = store.load_bytes(blob_ref) else {
-        return Ok(None);
-    };
-    if let Some(expected_hex) = blob_ref.as_str().strip_prefix("blob:sha256:") {
-        let actual = ContentDigest::sha256_of(&bytes);
-        if actual.as_hex() != expected_hex {
-            return Err(AnthropicError::ReplayIntegrityError(format!(
-                "digest mismatch for {blob_ref}: expected {expected_hex}, got {}",
-                actual.as_hex()
-            )));
-        }
-    }
-    Ok(Some(bytes))
 }
 
 /// Kind of immutable signed Anthropic assistant block preserved verbatim.

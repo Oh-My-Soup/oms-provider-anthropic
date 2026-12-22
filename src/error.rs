@@ -3,8 +3,14 @@
 use std::fmt;
 
 use oms_contracts::{ContractError, LogicalCallId};
+use oms_provider_support::{
+    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
+};
 use oms_sdk::SdkError;
 use thiserror::Error;
+
+/// How the Messages API reports errors.
+pub(crate) const ERROR_FORMAT: JsonErrorFormat = JsonErrorFormat::new(ErrorCodeField::TypeOrCode);
 
 /// Classification of an RFC-0001 B4 malformed native correlation failure for Anthropic `tool_use` blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +98,18 @@ impl AnthropicError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+}
+
+impl From<LogicalCallIdsExhausted> for AnthropicError {
+    fn from(error: LogicalCallIdsExhausted) -> Self {
+        Self::IdOverflow(error.to_string())
+    }
+}
+
+impl From<ReplayDigestMismatch> for AnthropicError {
+    fn from(error: ReplayDigestMismatch) -> Self {
+        Self::ReplayIntegrityError(error.to_string())
     }
 }
 

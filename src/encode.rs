@@ -15,12 +15,15 @@
 //! - Ephemeral cache breakpoints are planned and applied via [`crate::cache`] respecting the
 //!   hard 4-breakpoint cap and ~20-block lookback window.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, ExecutionOwner, InjectionReceipt,
-    LogicalCallId, MessageRole, PromptRegion, ProviderCallId, ProviderRequestPlan,
-    ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolOutcome, ToolResultBlock, TurnId,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, ProviderCallId,
+    ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+};
+use oms_provider_support::{
+    collect_contributions, extract_host_call_order, plain_text, projection_digest,
+    scrub_error_label,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -32,42 +35,19 @@ use crate::{
     },
     config::{
         AnthropicCacheTtl, AnthropicMessagesConfig, COMPACTION_BETA, EXTENDED_CACHE_TTL_BETA,
-        INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA, PROVIDER_MODULE_ID,
+        INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA,
     },
     error::{AnthropicError, MalformedCorrelationKind},
-    replay::{
-        AnthropicNativeCompactionPayload, AnthropicSignedBlocksPayload, ReplayPayloadStore,
-        VerbatimJson, VerbatimSignedBlock, load_verified_payload,
-    },
+    replay::{ReplayPayloadStore, VerbatimJson},
 };
 
-/// Optional resolver for frozen [`InjectionReceipt`] payload bytes not already inlined
-/// inside [`ProviderRequestPlan::messages`].
-pub trait ContributionResolver: Send + Sync {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String>;
-}
+mod replay_resolution;
+mod tool_results;
 
-/// Simple in-memory [`ContributionResolver`] keyed by [`BlobRef`].
-#[derive(Debug, Default, Clone)]
-pub struct InMemoryContributionResolver {
-    blobs: BTreeMap<BlobRef, String>,
-}
-
-impl InMemoryContributionResolver {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, blob_ref: BlobRef, rendered_text: impl Into<String>) {
-        self.blobs.insert(blob_ref, rendered_text.into());
-    }
-}
-
-impl ContributionResolver for InMemoryContributionResolver {
-    fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-        self.blobs.get(&receipt.rendered_content_ref).cloned()
-    }
-}
+pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
+use replay_resolution::resolve_replay_attachments;
+use tool_results::encode_ordered_tool_results;
+pub use tool_results::encode_tool_outcome;
 
 /// Options controlling Anthropic request encoding (contribution lookup & verbatim replay store).
 #[derive(Default)]
@@ -140,100 +120,15 @@ pub fn compute_projection_digest(
     plan: &ProviderRequestPlan,
     covered_entries: &[u64],
 ) -> ContentDigest {
-    let compat_key = config.compatibility_key();
-    let model = effective_model(config, plan);
-
-    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
-        .messages
-        .iter()
-        .map(|msg| (msg.entry_id, msg))
-        .collect();
-
-    let covered_msgs: Vec<Value> = covered_entries
-        .iter()
-        .filter_map(|id| msg_by_id.get(id))
-        .map(|msg| {
-            let receipt_fingerprints: Vec<Value> = msg
-                .injection_receipts
-                .iter()
-                .map(receipt_immutable_fingerprint)
-                .collect();
-            json!({
-                "entry_id": msg.entry_id,
-                "parent_entry_id": msg.parent_entry_id,
-                "role": msg.role,
-                "content": msg.content,
-                "receipts": receipt_fingerprints,
-            })
-        })
-        .collect();
-
-    let tools_fingerprint: Vec<Value> = plan
-        .tools
-        .iter()
-        .map(|tool| {
-            json!({
-                "tool_id": tool.tool_id,
-                "description": tool.description,
-                "input_schema_json": tool.input_schema_json,
-            })
-        })
-        .collect();
-
-    let mut prefix_receipts: Vec<&InjectionReceipt> = plan
-        .rendered_contributions
-        .iter()
-        .filter(|receipt| {
-            matches!(
-                receipt.placement,
-                PromptRegion::SystemInstructions
-                    | PromptRegion::ToolDefs
-                    | PromptRegion::SessionStartMemory
-                    | PromptRegion::CompactionEpoch
-            )
-        })
-        .collect();
-    prefix_receipts.sort_by(|left, right| {
-        (
-            left.placement,
-            left.ordering_key.as_str(),
-            left.injection_id.as_str(),
-        )
-            .cmp(&(
-                right.placement,
-                right.ordering_key.as_str(),
-                right.injection_id.as_str(),
-            ))
-    });
-    let receipts_fingerprint: Vec<Value> = prefix_receipts
-        .into_iter()
-        .map(receipt_immutable_fingerprint)
-        .collect();
-
-    let canonical_payload = json!({
-        "compatibility_key": compat_key,
-        "model": model,
-        "system_override": config.system_override,
-        "tools": tools_fingerprint,
-        "prefix_contributions": receipts_fingerprint,
-        "messages": covered_msgs,
-    });
-
-    let bytes = serde_json::to_vec(&canonical_payload).unwrap_or_default();
-    ContentDigest::sha256_of(&bytes)
-}
-
-fn receipt_immutable_fingerprint(receipt: &InjectionReceipt) -> Value {
-    json!({
-        "injection_id": receipt.injection_id,
-        "module_digest": receipt.module_digest,
-        "config_digest": receipt.config_digest,
-        "renderer_version": receipt.renderer_version,
-        "placement": receipt.placement,
-        "ordering_key": receipt.ordering_key,
-        "rendered_content_digest": receipt.rendered_content_digest,
-        "visibility_scope": receipt.visibility_scope,
-    })
+    projection_digest::compute_projection_digest(
+        plan,
+        covered_entries,
+        &config.compatibility_key(),
+        [
+            ("model", json!(effective_model(config, plan))),
+            ("system_override", json!(config.system_override)),
+        ],
+    )
 }
 
 /// Map a canonical [`ToolDescriptor`] to an Anthropic Messages tool definition (`input_schema`).
@@ -245,178 +140,12 @@ pub fn encode_tool_descriptor(desc: &ToolDescriptor) -> Value {
     })
 }
 
-/// Encode a canonical [`ToolOutcome`] into `(content_string, is_error)` for Anthropic `tool_result`.
-///
-/// Strictly guarantees the non-empty, non-whitespace content invariant whenever `is_error == true`
-/// (`ToolOutcome::Failed`, `Denied`, `Cancelled`, `OutcomeUnknown`, or `Completed` with
-/// `output.is_error == true`).
-pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
-    match outcome {
-        ToolOutcome::Completed { output } => {
-            let mut text_segments: Vec<String> = Vec::new();
-            for block in &output.content_blocks {
-                match block {
-                    ContentBlock::Text { text } => text_segments.push(text.clone()),
-                    ContentBlock::Redacted { reason, .. } => {
-                        text_segments.push(format!("[redacted: {reason}]"));
-                    }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                        text_segments.push(format!("[artifact: {display} ({media_type})]"));
-                    }
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
-                    }
-                    ContentBlock::Reasoning { .. }
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ToolResult(_) => {}
-                }
-            }
-            let joined = text_segments.join("\n");
-            let content = if !joined.trim().is_empty() {
-                joined
-            } else if !output.details_json.is_null() {
-                serde_json::to_string(&output.details_json).unwrap_or_else(|_| "{}".to_owned())
-            } else if output.is_error {
-                "tool execution failed".to_owned()
-            } else {
-                joined
-            };
-            if output.is_error {
-                (
-                    ensure_non_empty_error(content, "tool execution failed"),
-                    true,
-                )
-            } else {
-                (content, false)
-            }
-        }
-        ToolOutcome::Failed {
-            error_code,
-            message,
-            retryable,
-        } => {
-            let non_empty_msg = if message.trim().is_empty() {
-                "tool execution failed"
-            } else {
-                message.as_str()
-            };
-            let code = if error_code.trim().is_empty() {
-                "tool_failed"
-            } else {
-                error_code.as_str()
-            };
-            let encoded = serde_json::to_string(&json!({
-                "status": "failed",
-                "error_code": code,
-                "message": non_empty_msg,
-                "retryable": retryable,
-            }))
-            .unwrap_or_else(|_| non_empty_msg.to_owned());
-            (
-                ensure_non_empty_error(encoded, "tool execution failed"),
-                true,
-            )
-        }
-        ToolOutcome::Denied {
-            reason,
-            hard_denial,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution denied"
-            } else {
-                reason.as_str()
-            };
-            let encoded = serde_json::to_string(&json!({
-                "status": "denied",
-                "reason": non_empty,
-                "hard_denial": hard_denial,
-            }))
-            .unwrap_or_else(|_| non_empty.to_owned());
-            (
-                ensure_non_empty_error(encoded, "tool execution denied"),
-                true,
-            )
-        }
-        ToolOutcome::Cancelled {
-            reason,
-            non_execution_proven,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution cancelled"
-            } else {
-                reason.as_str()
-            };
-            let encoded = serde_json::to_string(&json!({
-                "status": "cancelled",
-                "reason": non_empty,
-                "non_execution_proven": non_execution_proven,
-            }))
-            .unwrap_or_else(|_| non_empty.to_owned());
-            (
-                ensure_non_empty_error(encoded, "tool execution cancelled"),
-                true,
-            )
-        }
-        ToolOutcome::OutcomeUnknown {
-            reason,
-            last_observed_state,
-        } => {
-            let non_empty = if reason.trim().is_empty() {
-                "tool execution outcome unknown"
-            } else {
-                reason.as_str()
-            };
-            let encoded = serde_json::to_string(&json!({
-                "status": "outcome_unknown",
-                "reason": non_empty,
-                "last_observed_state": last_observed_state,
-            }))
-            .unwrap_or_else(|_| non_empty.to_owned());
-            (
-                ensure_non_empty_error(encoded, "tool execution outcome unknown"),
-                true,
-            )
-        }
-    }
-}
-
-fn ensure_non_empty_error(candidate: String, fallback: &str) -> String {
-    if candidate.trim().is_empty() {
-        fallback.to_owned()
-    } else {
-        candidate
-    }
-}
-
 /// Convenience wrapper around [`encode_messages_request_with_options`].
 pub fn encode_messages_request(
     config: &AnthropicMessagesConfig,
     plan: &ProviderRequestPlan,
 ) -> Result<EncodedMessagesRequest, AnthropicError> {
     encode_messages_request_with_options(config, plan, &EncodeOptions::new())
-}
-
-struct ResolvedReplayAttachments {
-    /// Assistant message index -> verbatim signed blocks (`thinking`, `redacted_thinking`).
-    signed_blocks_by_msg_idx: HashMap<usize, Vec<VerbatimSignedBlock>>,
-    /// Message index -> verbatim signed/legacy `compaction` payloads attached to that message.
-    compactions_by_msg_idx: HashMap<usize, Vec<AnthropicNativeCompactionPayload>>,
-    /// Standalone compaction blocks whose covered entries were already pruned from `plan.messages`.
-    standalone_compactions: Vec<AnthropicNativeCompactionPayload>,
-    /// True if any compatible signed compaction block is being replayed.
-    carries_signed_compaction: bool,
-    /// True if any compatible legacy encrypted compaction block is being replayed.
-    carries_legacy_compaction: bool,
-    /// Count of foreign or incompatible attachments safely stripped/ignored.
-    stripped_foreign_attachments: usize,
 }
 
 /// Encode a frozen [`ProviderRequestPlan`] into an Anthropic Messages API request with
@@ -458,8 +187,12 @@ pub fn encode_messages_request_with_options(
             embedded_injection_ids.insert(receipt.injection_id.as_str());
         }
     }
-    let (system_contributions, developer_contributions) =
-        collect_extra_contributions(plan, &embedded_injection_ids, options.contribution_resolver);
+    let (system_contributions, developer_contributions) = collect_contributions(
+        plan,
+        &embedded_injection_ids,
+        options.contribution_resolver,
+        false,
+    );
 
     // 4. Assemble top-level `system` blocks from config override, leading System messages,
     //    and SystemInstructions frozen contributions.
@@ -479,7 +212,7 @@ pub fn encode_messages_request_with_options(
         .get(msg_start_idx)
         .filter(|msg| msg.role == MessageRole::System)
     {
-        let sys_text = extract_plain_text(msg);
+        let sys_text = plain_text(msg);
         if !sys_text.trim().is_empty() {
             system_blocks.push(json!({ "type": "text", "text": sys_text }));
         }
@@ -874,183 +607,6 @@ enum WireContentBlockRef<'a> {
     Raw(&'a VerbatimJson),
 }
 
-fn resolve_replay_attachments(
-    plan: &ProviderRequestPlan,
-    compat_key: &ReplayCompatibilityKey,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<ResolvedReplayAttachments, AnthropicError> {
-    let mut signed_blocks_by_msg_idx: HashMap<usize, Vec<VerbatimSignedBlock>> = HashMap::new();
-    let mut compactions_by_msg_idx: HashMap<usize, Vec<AnthropicNativeCompactionPayload>> =
-        HashMap::new();
-    let mut standalone_compactions: Vec<AnthropicNativeCompactionPayload> = Vec::new();
-    let mut carries_signed_compaction = false;
-    let mut carries_legacy_compaction = false;
-    let mut stripped_foreign_attachments = 0usize;
-
-    let entry_to_index: HashMap<u64, usize> = plan
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, msg)| (msg.entry_id, index))
-        .collect();
-
-    for att in &plan.replay_attachments {
-        // Only replay attachments owned by this provider AND matching the exact compatibility key.
-        // Foreign or incompatible signed attachments are cleanly stripped/ignored!
-        if att.owner.as_str() != PROVIDER_MODULE_ID || &att.compatibility_key != compat_key {
-            stripped_foreign_attachments += 1;
-            continue;
-        }
-
-        let Some(store) = replay_store else {
-            continue;
-        };
-
-        match att.replay_mode {
-            oms_contracts::ReplayMode::SignedBlock => {
-                let Some(raw_bytes) = load_verified_payload(store, &att.payload_ref)? else {
-                    continue;
-                };
-                let payload: AnthropicSignedBlocksPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|error| {
-                        AnthropicError::ReplayIntegrityError(format!(
-                            "failed to decode SignedBlock payload {}: {error}",
-                            att.payload_ref
-                        ))
-                    })?;
-                if payload.blocks.is_empty() {
-                    continue;
-                }
-                if let Some(target_idx) = find_target_assistant_index(
-                    &plan.messages,
-                    &entry_to_index,
-                    &att.covered_entries,
-                    payload.turn_id,
-                ) {
-                    signed_blocks_by_msg_idx
-                        .entry(target_idx)
-                        .or_default()
-                        .extend(payload.blocks);
-                }
-            }
-
-            oms_contracts::ReplayMode::NativeCompaction => {
-                let Some(raw_bytes) = load_verified_payload(store, &att.payload_ref)? else {
-                    continue;
-                };
-                let payload: AnthropicNativeCompactionPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|error| {
-                        AnthropicError::ReplayIntegrityError(format!(
-                            "failed to decode NativeCompaction payload {}: {error}",
-                            att.payload_ref
-                        ))
-                    })?;
-
-                if payload.is_signed {
-                    carries_signed_compaction = true;
-                }
-                if payload.is_legacy_encrypted {
-                    carries_legacy_compaction = true;
-                }
-
-                if let Some(target_idx) = find_target_compaction_index(
-                    &plan.messages,
-                    &entry_to_index,
-                    &att.covered_entries,
-                    payload.turn_id,
-                ) {
-                    compactions_by_msg_idx
-                        .entry(target_idx)
-                        .or_default()
-                        .push(payload);
-                } else {
-                    standalone_compactions.push(payload);
-                }
-            }
-
-            oms_contracts::ReplayMode::CorrelationMetadata
-            | oms_contracts::ReplayMode::AppendDelta
-            | oms_contracts::ReplayMode::ReplacePrefix => {}
-        }
-    }
-
-    Ok(ResolvedReplayAttachments {
-        signed_blocks_by_msg_idx,
-        compactions_by_msg_idx,
-        standalone_compactions,
-        carries_signed_compaction,
-        carries_legacy_compaction,
-        stripped_foreign_attachments,
-    })
-}
-
-fn find_target_assistant_index(
-    messages: &[CanonicalMessage],
-    entry_to_index: &HashMap<u64, usize>,
-    covered_entries: &[u64],
-    turn_id: TurnId,
-) -> Option<usize> {
-    // 1. Direct match: last Assistant message explicitly listed in `covered_entries`.
-    for entry_id in covered_entries.iter().rev() {
-        if let Some(&idx) = entry_to_index.get(entry_id) {
-            if messages
-                .get(idx)
-                .is_some_and(|msg| msg.role == MessageRole::Assistant)
-            {
-                return Some(idx);
-            }
-        }
-    }
-
-    // 2. Turn match: Assistant message with matching `turn_id`.
-    if let Some(idx) = messages
-        .iter()
-        .rposition(|msg| msg.role == MessageRole::Assistant && msg.turn_id == turn_id)
-    {
-        return Some(idx);
-    }
-
-    // 3. Adjacent match: first Assistant message immediately following `covered_entries.last()`.
-    if let Some(last_covered) = covered_entries.last() {
-        if let Some(&idx) = entry_to_index.get(last_covered) {
-            if let Some(next_msg) = messages.get(idx + 1) {
-                if next_msg.role == MessageRole::Assistant {
-                    return Some(idx + 1);
-                }
-            }
-        }
-    }
-
-    None
-}
-
-fn find_target_compaction_index(
-    messages: &[CanonicalMessage],
-    entry_to_index: &HashMap<u64, usize>,
-    covered_entries: &[u64],
-    turn_id: TurnId,
-) -> Option<usize> {
-    // 1. Direct match on Assistant message in `covered_entries`.
-    for entry_id in covered_entries.iter().rev() {
-        if let Some(&idx) = entry_to_index.get(entry_id) {
-            if messages
-                .get(idx)
-                .is_some_and(|msg| msg.role == MessageRole::Assistant)
-            {
-                return Some(idx);
-            }
-        }
-    }
-    // 2. Turn match on Assistant message.
-    if let Some(idx) = messages
-        .iter()
-        .rposition(|msg| msg.role == MessageRole::Assistant && msg.turn_id == turn_id)
-    {
-        return Some(idx);
-    }
-    None
-}
-
 fn compute_required_betas(
     config: &AnthropicMessagesConfig,
     carries_signed_compaction: bool,
@@ -1129,150 +685,8 @@ fn require_native_tool_use_id(spec: &ToolCallSpec) -> Result<&str, AnthropicErro
             native_call_id: None,
             detail: format!(
                 "cannot replay host tool_use `{}` ({}) without native ProviderCallId",
-                spec.tool_name, spec.logical_call_id
+                scrub_error_label(&spec.tool_name),
+                spec.logical_call_id
             ),
         })
-}
-
-fn extract_host_call_order(msg: &CanonicalMessage) -> Vec<(LogicalCallId, Option<ProviderCallId>)> {
-    msg.content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::ToolCall(spec) if spec.execution_owner == ExecutionOwner::Host => {
-                Some((spec.logical_call_id, spec.provider_call_id.clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn encode_ordered_tool_results(
-    results: &[&ToolResultBlock],
-    call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
-    expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
-) -> Result<Vec<EncodedWireBlock>, AnthropicError> {
-    let mut resolved: Vec<(usize, &ToolResultBlock, String)> = Vec::with_capacity(results.len());
-    for (orig_idx, result) in results.iter().enumerate() {
-        let native_id = result
-            .provider_call_id
-            .as_ref()
-            .or_else(|| call_id_by_logical.get(&result.logical_call_id))
-            .map(|id| id.as_str().trim().to_owned())
-            .filter(|native| !native.is_empty())
-            .ok_or_else(|| AnthropicError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-                logical_call_ids: vec![result.logical_call_id],
-                native_call_id: None,
-                detail: format!(
-                    "cannot encode Anthropic tool_result for `{}` ({}) without native tool_use_id",
-                    result.tool_name, result.logical_call_id
-                ),
-            })?;
-        resolved.push((orig_idx, result, native_id));
-    }
-
-    // Order strictly by preceding assistant `tool_use` canonical order.
-    resolved.sort_by_key(|(orig_idx, result, native_id)| {
-        let canonical_pos = expected_call_order
-            .iter()
-            .position(|(expected_logical, expected_native)| {
-                *expected_logical == result.logical_call_id
-                    || expected_native
-                        .as_ref()
-                        .is_some_and(|n| n.as_str() == native_id.as_str())
-            })
-            .unwrap_or(usize::MAX);
-        (canonical_pos, *orig_idx)
-    });
-
-    let mut emitted_ids: HashSet<String> = HashSet::new();
-    let mut blocks: Vec<EncodedWireBlock> = Vec::with_capacity(resolved.len());
-
-    for (_orig_idx, result, native_id) in resolved {
-        if !emitted_ids.insert(native_id.clone()) {
-            continue;
-        }
-        let (content, is_error) = encode_tool_outcome(&result.outcome);
-        let mut obj = serde_json::Map::new();
-        obj.insert("type".to_owned(), Value::String("tool_result".to_owned()));
-        obj.insert("tool_use_id".to_owned(), Value::String(native_id));
-        obj.insert("content".to_owned(), Value::String(content));
-        if is_error {
-            obj.insert("is_error".to_owned(), Value::Bool(true));
-        }
-        blocks.push(EncodedWireBlock::CacheableJson(Value::Object(obj)));
-    }
-
-    Ok(blocks)
-}
-
-fn collect_extra_contributions(
-    plan: &ProviderRequestPlan,
-    embedded_injection_ids: &HashSet<&str>,
-    resolver: Option<&dyn ContributionResolver>,
-) -> (Vec<String>, Vec<String>) {
-    let Some(resolver) = resolver else {
-        return (Vec::new(), Vec::new());
-    };
-
-    let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|left, right| {
-        (
-            left.placement,
-            left.ordering_key.as_str(),
-            left.injection_id.as_str(),
-        )
-            .cmp(&(
-                right.placement,
-                right.ordering_key.as_str(),
-                right.injection_id.as_str(),
-            ))
-    });
-
-    let mut seen_keys: HashSet<(&str, &str)> = HashSet::new();
-    let mut system_parts = Vec::new();
-    let mut developer_parts = Vec::new();
-
-    for receipt in ordered {
-        if embedded_injection_ids.contains(receipt.injection_id.as_str()) {
-            continue;
-        }
-        let dedup_key = (
-            receipt.injection_id.as_str(),
-            receipt.rendered_content_digest.as_hex(),
-        );
-        if !seen_keys.insert(dedup_key) {
-            continue;
-        }
-        let Some(text) = resolver.resolve_contribution(receipt) else {
-            continue;
-        };
-        if text.is_empty() {
-            continue;
-        }
-
-        match receipt.placement {
-            PromptRegion::SystemInstructions => system_parts.push(text),
-            PromptRegion::ToolDefs
-            | PromptRegion::SessionStartMemory
-            | PromptRegion::HistoricalExchanges
-            | PromptRegion::TurnLocalRecall
-            | PromptRegion::VolatileTail
-            | PromptRegion::CompactionEpoch => developer_parts.push(text),
-        }
-    }
-
-    (system_parts, developer_parts)
-}
-
-fn extract_plain_text(msg: &CanonicalMessage) -> String {
-    let mut parts = Vec::new();
-    for block in &msg.content {
-        if let ContentBlock::Text { text } = block {
-            if !text.is_empty() {
-                parts.push(text.as_str());
-            }
-        }
-    }
-    parts.join("\n")
 }
