@@ -143,8 +143,11 @@ pub fn compute_projection_digest(
     let compat_key = config.compatibility_key();
     let model = effective_model(config, plan);
 
-    let msg_by_id: HashMap<u64, &CanonicalMessage> =
-        plan.messages.iter().map(|m| (m.entry_id, m)).collect();
+    let msg_by_id: HashMap<u64, &CanonicalMessage> = plan
+        .messages
+        .iter()
+        .map(|msg| (msg.entry_id, msg))
+        .collect();
 
     let covered_msgs: Vec<Value> = covered_entries
         .iter()
@@ -168,11 +171,11 @@ pub fn compute_projection_digest(
     let tools_fingerprint: Vec<Value> = plan
         .tools
         .iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "tool_id": t.tool_id,
-                "description": t.description,
-                "input_schema_json": t.input_schema_json,
+                "tool_id": tool.tool_id,
+                "description": tool.description,
+                "input_schema_json": tool.input_schema_json,
             })
         })
         .collect();
@@ -180,9 +183,9 @@ pub fn compute_projection_digest(
     let mut prefix_receipts: Vec<&InjectionReceipt> = plan
         .rendered_contributions
         .iter()
-        .filter(|r| {
+        .filter(|receipt| {
             matches!(
-                r.placement,
+                receipt.placement,
                 PromptRegion::SystemInstructions
                     | PromptRegion::ToolDefs
                     | PromptRegion::SessionStartMemory
@@ -190,16 +193,16 @@ pub fn compute_projection_digest(
             )
         })
         .collect();
-    prefix_receipts.sort_by(|a, b| {
+    prefix_receipts.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
     let receipts_fingerprint: Vec<Value> = prefix_receipts
@@ -427,7 +430,7 @@ pub fn encode_messages_request_with_options(
     config.validate()?;
 
     let compat_key = config.compatibility_key();
-    let covered_entries: Vec<u64> = plan.messages.iter().map(|m| m.entry_id).collect();
+    let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
     // 1. Resolve compatible durable ReplayAttachments (SignedBlock & NativeCompaction)
@@ -465,16 +468,18 @@ pub fn encode_messages_request_with_options(
         .system_override
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|text| !text.is_empty())
     {
         system_blocks.push(json!({ "type": "text", "text": sys }));
     }
 
     let mut msg_start_idx = 0usize;
-    while msg_start_idx < plan.messages.len()
-        && plan.messages[msg_start_idx].role == MessageRole::System
+    while let Some(msg) = plan
+        .messages
+        .get(msg_start_idx)
+        .filter(|msg| msg.role == MessageRole::System)
     {
-        let sys_text = extract_plain_text(&plan.messages[msg_start_idx]);
+        let sys_text = extract_plain_text(msg);
         if !sys_text.trim().is_empty() {
             system_blocks.push(json!({ "type": "text", "text": sys_text }));
         }
@@ -522,8 +527,7 @@ pub fn encode_messages_request_with_options(
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx = msg_start_idx;
 
-    while idx < plan.messages.len() {
-        let msg = &plan.messages[idx];
+    while let Some(msg) = plan.messages.get(idx) {
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 // If a compatible NativeCompaction attachment is anchored to this message
@@ -532,9 +536,9 @@ pub fn encode_messages_request_with_options(
                 if let Some(compactions) = resolved_replay.compactions_by_msg_idx.get(&idx) {
                     let blocks: Vec<EncodedWireBlock> = compactions
                         .iter()
-                        .map(|c| {
+                        .map(|compaction| {
                             EncodedWireBlock::VerbatimNonCacheable(
-                                c.raw_compaction_block_json.clone(),
+                                compaction.raw_compaction_block_json.clone(),
                             )
                         })
                         .collect();
@@ -562,7 +566,7 @@ pub fn encode_messages_request_with_options(
                                 ));
                             }
                         }
-                        ContentBlock::Reasoning { .. } => {
+                        ContentBlock::Reasoning { .. } | ContentBlock::ToolCall(_) => {
                             // Non-assistant turns never emit signed thinking blocks.
                         }
                         ContentBlock::ImageRef {
@@ -594,7 +598,6 @@ pub fn encode_messages_request_with_options(
                         ContentBlock::ToolResult(res) => {
                             inline_results.push(res);
                         }
-                        ContentBlock::ToolCall(_) => {}
                     }
                 }
 
@@ -647,7 +650,7 @@ pub fn encode_messages_request_with_options(
                 // including empty-text signed `thinking` blocks!
                 if let Some(signed_blocks) = resolved_replay.signed_blocks_by_msg_idx.get(&idx) {
                     let mut sorted = signed_blocks.clone();
-                    sorted.sort_by_key(|b| b.block_index);
+                    sorted.sort_by_key(|block| block.block_index);
                     for sb in sorted {
                         opening_verbatim
                             .push(EncodedWireBlock::VerbatimNonCacheable(sb.raw_block_json));
@@ -661,8 +664,10 @@ pub fn encode_messages_request_with_options(
                                 json!({ "type": "text", "text": text }),
                             ));
                         }
-                        ContentBlock::Text { .. } => {}
-                        ContentBlock::Reasoning { .. } => {
+                        ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ToolResult(_) => {
                             // Compatible signed thinking blocks are emitted verbatim via the
                             // verified SignedBlock ReplayAttachment above. Foreign or unsigned
                             // reasoning is NEVER replayed as fake signed Anthropic thinking and
@@ -696,7 +701,6 @@ pub fn encode_messages_request_with_options(
                                 "text": format!("[redacted: {reason}]"),
                             })));
                         }
-                        ContentBlock::ImageRef { .. } | ContentBlock::ToolResult(_) => {}
                     }
                 }
 
@@ -727,9 +731,13 @@ pub fn encode_messages_request_with_options(
                 // `tool_result` blocks ordered strictly in canonical `tool_use` call order!
                 let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
                 let mut entry_ids: Vec<u64> = Vec::new();
-                while idx < plan.messages.len() && plan.messages[idx].role == MessageRole::Tool {
-                    entry_ids.push(plan.messages[idx].entry_id);
-                    for block in &plan.messages[idx].content {
+                while let Some(tool_msg) = plan
+                    .messages
+                    .get(idx)
+                    .filter(|next| next.role == MessageRole::Tool)
+                {
+                    entry_ids.push(tool_msg.entry_id);
+                    for block in &tool_msg.content {
                         if let ContentBlock::ToolResult(res) = block {
                             grouped_results.push(res);
                         }
@@ -760,7 +768,7 @@ pub fn encode_messages_request_with_options(
     let ack_entries = plan
         .continuation
         .as_ref()
-        .map(|c| c.acknowledged_input.as_slice());
+        .map(|continuation| continuation.acknowledged_input.as_slice());
     let cache_plan = plan_cache_breakpoints(&system_blocks, &tools, &wire_messages, ack_entries);
     if config.enable_prompt_caching {
         apply_cache_breakpoints(
@@ -782,11 +790,11 @@ pub fn encode_messages_request_with_options(
 
     // 9. Serialize wire body DIRECTLY using `VerbatimJson` for signed blocks so signed bytes
     //    NEVER pass through `serde_json::Value`!
-    let thinking_wire = config.thinking.as_ref().and_then(|t| {
-        if !t.enabled {
+    let thinking_wire = config.thinking.as_ref().and_then(|thinking| {
+        if !thinking.enabled {
             return None;
         }
-        if let Some(budget) = t.budget_tokens {
+        if let Some(budget) = thinking.budget_tokens {
             Some(json!({ "type": "enabled", "budget_tokens": budget }))
         } else {
             Some(json!({ "type": "adaptive" }))
@@ -806,13 +814,13 @@ pub fn encode_messages_request_with_options(
         thinking: thinking_wire.as_ref(),
         messages: wire_messages
             .iter()
-            .map(|m| WireAnthropicMessage {
-                role: m.role,
-                content: m
+            .map(|message| WireAnthropicMessage {
+                role: message.role,
+                content: message
                     .content
                     .iter()
-                    .map(|b| match b {
-                        EncodedWireBlock::CacheableJson(v) => WireContentBlockRef::Json(v),
+                    .map(|block| match block {
+                        EncodedWireBlock::CacheableJson(value) => WireContentBlockRef::Json(value),
                         EncodedWireBlock::VerbatimNonCacheable(raw) => {
                             WireContentBlockRef::Raw(raw)
                         }
@@ -822,10 +830,10 @@ pub fn encode_messages_request_with_options(
             .collect(),
     };
 
-    let body_bytes =
-        serde_json::to_vec(&wire_request).map_err(|e| AnthropicError::Json(e.to_string()))?;
-    let body: Value =
-        serde_json::from_slice(&body_bytes).map_err(|e| AnthropicError::Json(e.to_string()))?;
+    let body_bytes = serde_json::to_vec(&wire_request)
+        .map_err(|error| AnthropicError::Json(error.to_string()))?;
+    let body: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|error| AnthropicError::Json(error.to_string()))?;
 
     Ok(EncodedMessagesRequest {
         body_bytes,
@@ -883,7 +891,7 @@ fn resolve_replay_attachments(
         .messages
         .iter()
         .enumerate()
-        .map(|(i, m)| (m.entry_id, i))
+        .map(|(index, msg)| (msg.entry_id, index))
         .collect();
 
     for att in &plan.replay_attachments {
@@ -904,9 +912,9 @@ fn resolve_replay_attachments(
                     continue;
                 };
                 let payload: AnthropicSignedBlocksPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|e| {
+                    .map_err(|error| {
                         AnthropicError::ReplayIntegrityError(format!(
-                            "failed to decode SignedBlock payload {}: {e}",
+                            "failed to decode SignedBlock payload {}: {error}",
                             att.payload_ref
                         ))
                     })?;
@@ -931,9 +939,9 @@ fn resolve_replay_attachments(
                     continue;
                 };
                 let payload: AnthropicNativeCompactionPayload = serde_json::from_slice(&raw_bytes)
-                    .map_err(|e| {
+                    .map_err(|error| {
                         AnthropicError::ReplayIntegrityError(format!(
-                            "failed to decode NativeCompaction payload {}: {e}",
+                            "failed to decode NativeCompaction payload {}: {error}",
                             att.payload_ref
                         ))
                     })?;
@@ -985,7 +993,10 @@ fn find_target_assistant_index(
     // 1. Direct match: last Assistant message explicitly listed in `covered_entries`.
     for entry_id in covered_entries.iter().rev() {
         if let Some(&idx) = entry_to_index.get(entry_id) {
-            if messages[idx].role == MessageRole::Assistant {
+            if messages
+                .get(idx)
+                .is_some_and(|msg| msg.role == MessageRole::Assistant)
+            {
                 return Some(idx);
             }
         }
@@ -994,7 +1005,7 @@ fn find_target_assistant_index(
     // 2. Turn match: Assistant message with matching `turn_id`.
     if let Some(idx) = messages
         .iter()
-        .rposition(|m| m.role == MessageRole::Assistant && m.turn_id == turn_id)
+        .rposition(|msg| msg.role == MessageRole::Assistant && msg.turn_id == turn_id)
     {
         return Some(idx);
     }
@@ -1022,7 +1033,10 @@ fn find_target_compaction_index(
     // 1. Direct match on Assistant message in `covered_entries`.
     for entry_id in covered_entries.iter().rev() {
         if let Some(&idx) = entry_to_index.get(entry_id) {
-            if messages[idx].role == MessageRole::Assistant {
+            if messages
+                .get(idx)
+                .is_some_and(|msg| msg.role == MessageRole::Assistant)
+            {
                 return Some(idx);
             }
         }
@@ -1030,7 +1044,7 @@ fn find_target_compaction_index(
     // 2. Turn match on Assistant message.
     if let Some(idx) = messages
         .iter()
-        .rposition(|m| m.role == MessageRole::Assistant && m.turn_id == turn_id)
+        .rposition(|msg| msg.role == MessageRole::Assistant && msg.turn_id == turn_id)
     {
         return Some(idx);
     }
@@ -1108,7 +1122,7 @@ fn require_native_tool_use_id(spec: &ToolCallSpec) -> Result<&str, AnthropicErro
     spec.provider_call_id
         .as_ref()
         .map(|id| id.as_str().trim())
-        .filter(|s| !s.is_empty())
+        .filter(|native| !native.is_empty())
         .ok_or_else(|| AnthropicError::MalformedNativeCorrelation {
             kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
             logical_call_ids: vec![spec.logical_call_id],
@@ -1144,7 +1158,7 @@ fn encode_ordered_tool_results(
             .as_ref()
             .or_else(|| call_id_by_logical.get(&result.logical_call_id))
             .map(|id| id.as_str().trim().to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|native| !native.is_empty())
             .ok_or_else(|| AnthropicError::MalformedNativeCorrelation {
                 kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
                 logical_call_ids: vec![result.logical_call_id],
@@ -1202,16 +1216,16 @@ fn collect_extra_contributions(
     };
 
     let mut ordered: Vec<&InjectionReceipt> = plan.rendered_contributions.iter().collect();
-    ordered.sort_by(|a, b| {
+    ordered.sort_by(|left, right| {
         (
-            a.placement,
-            a.ordering_key.as_str(),
-            a.injection_id.as_str(),
+            left.placement,
+            left.ordering_key.as_str(),
+            left.injection_id.as_str(),
         )
             .cmp(&(
-                b.placement,
-                b.ordering_key.as_str(),
-                b.injection_id.as_str(),
+                right.placement,
+                right.ordering_key.as_str(),
+                right.injection_id.as_str(),
             ))
     });
 

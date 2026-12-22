@@ -24,9 +24,10 @@ pub struct VerbatimJson(Box<RawValue>);
 impl VerbatimJson {
     /// Wrap a syntactically valid raw JSON string without mutating a single byte.
     pub fn from_raw_json(raw: impl Into<String>) -> Result<Self, AnthropicError> {
-        let s = raw.into();
-        let boxed = RawValue::from_string(s)
-            .map_err(|e| AnthropicError::Json(format!("invalid verbatim JSON block: {e}")))?;
+        let raw_json = raw.into();
+        let boxed = RawValue::from_string(raw_json).map_err(|error| {
+            AnthropicError::Json(format!("invalid verbatim JSON block: {error}"))
+        })?;
         Ok(Self(boxed))
     }
 
@@ -101,7 +102,7 @@ impl InMemoryReplayPayloadStore {
     }
 
     pub fn len(&self) -> usize {
-        self.blobs.read().map(|g| g.len()).unwrap_or(0)
+        self.blobs.read().map_or(0, |blobs| blobs.len())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -111,8 +112,7 @@ impl InMemoryReplayPayloadStore {
     pub fn contains(&self, blob_ref: &BlobRef) -> bool {
         self.blobs
             .read()
-            .map(|g| g.contains_key(blob_ref))
-            .unwrap_or(false)
+            .is_ok_and(|blobs| blobs.contains_key(blob_ref))
     }
 }
 
@@ -127,7 +127,7 @@ impl ReplayPayloadStore for InMemoryReplayPayloadStore {
         self.blobs
             .read()
             .ok()
-            .and_then(|g| g.get(blob_ref).cloned())
+            .and_then(|blobs| blobs.get(blob_ref).cloned())
     }
 }
 
@@ -139,8 +139,8 @@ pub fn store_verified_payload(
 ) -> Result<BlobRef, AnthropicError> {
     let digest = ContentDigest::sha256_of(&bytes);
     let blob_ref = BlobRef::new(format!("blob:sha256:{}", digest.as_hex()))?;
-    if let Some(s) = store {
-        s.store_bytes(blob_ref.clone(), bytes);
+    if let Some(payload_store) = store {
+        payload_store.store_bytes(blob_ref.clone(), bytes);
     }
     Ok(blob_ref)
 }

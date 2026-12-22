@@ -68,28 +68,28 @@ impl HttpCredentialBroker for MockHttpBroker {
     }
 }
 
-fn sse_ok(body: &str) -> Result<HttpBrokerResponse, SdkError> {
+fn sse_ok(body: &str) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "text/event-stream".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
         body: body.as_bytes().to_vec(),
         final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
         redirect_count: 0,
-    })
+    }
 }
 
-fn json_ok_raw(raw_json: &str) -> Result<HttpBrokerResponse, SdkError> {
+fn json_ok_raw(raw_json: &str) -> HttpBrokerResponse {
     let mut headers = BTreeMap::new();
     headers.insert("content-type".to_owned(), "application/json".to_owned());
-    Ok(HttpBrokerResponse {
+    HttpBrokerResponse {
         status: 200,
         headers,
         body: raw_json.as_bytes().to_vec(),
         final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
         redirect_count: 0,
-    })
+    }
 }
 
 fn default_config() -> AnthropicMessagesConfig {
@@ -180,25 +180,25 @@ fn count_all_cache_breakpoints(body: &Value) -> (usize, Vec<String>) {
     let mut locations = Vec::new();
 
     if let Some(sys) = body.get("system").and_then(Value::as_array) {
-        for (i, b) in sys.iter().enumerate() {
-            if b.get("cache_control").is_some() {
+        for (index, block) in sys.iter().enumerate() {
+            if block.get("cache_control").is_some() {
                 count += 1;
-                locations.push(format!("system[{i}]"));
+                locations.push(format!("system[{index}]"));
             }
         }
     }
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
-        for (i, t) in tools.iter().enumerate() {
-            if t.get("cache_control").is_some() {
+        for (index, tool) in tools.iter().enumerate() {
+            if tool.get("cache_control").is_some() {
                 count += 1;
-                locations.push(format!("tools[{i}]"));
+                locations.push(format!("tools[{index}]"));
             }
         }
     }
     if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
-        for (m, msg) in msgs.iter().enumerate() {
+        for (message_index, msg) in msgs.iter().enumerate() {
             if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-                for (b, block) in blocks.iter().enumerate() {
+                for (block_index, block) in blocks.iter().enumerate() {
                     if block.get("cache_control").is_some() {
                         count += 1;
                         let ty = block
@@ -209,7 +209,9 @@ fn count_all_cache_breakpoints(body: &Value) -> (usize, Vec<String>) {
                             matches!(ty, "text" | "image" | "tool_use" | "tool_result"),
                             "cache_control MUST NEVER be placed on non-cacheable block type `{ty}`"
                         );
-                        locations.push(format!("messages[{m}].content[{b}]({ty})"));
+                        locations.push(format!(
+                            "messages[{message_index}].content[{block_index}]({ty})"
+                        ));
                     }
                 }
             }
@@ -306,8 +308,8 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
     );
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(&sse_turn1),
-        sse_ok(sse_turn2),
+        Ok(sse_ok(&sse_turn1)),
+        Ok(sse_ok(sse_turn2)),
     ]));
     let clock = Arc::new(FixedClock::new(1_700_000_200_000));
     let provider = AnthropicMessagesProvider::new(default_config(), broker.clone())
@@ -355,13 +357,13 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
     );
 
     // Verify empty-text signed thinking block is preserved in assistant_content!
-    assert!(result1.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(result1.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Reasoning { text, signature: Some(sig) }
         if text.is_empty() && sig == empty_sig
     )));
-    assert!(result1.assistant_content.iter().any(|b| matches!(
-        b,
+    assert!(result1.assistant_content.iter().any(|block| matches!(
+        block,
         ContentBlock::Reasoning { text, signature: Some(sig) }
         if text == "Inspecting Cargo.toml." && sig == &rich_sig_full
     )));
@@ -370,16 +372,16 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
     let signed_att = result1
         .replay_attachments
         .iter()
-        .find(|a| a.replay_mode == ReplayMode::SignedBlock)
+        .find(|attachment| attachment.replay_mode == ReplayMode::SignedBlock)
         .expect("expected SignedBlock ReplayAttachment");
     assert_eq!(signed_att.owner.as_str(), PROVIDER_MODULE_ID);
     assert_eq!(
         signed_att.compatibility_key.api_family,
         ANTHROPIC_MESSAGES_API_FAMILY
     );
-    assert!(events1.iter().any(|e| matches!(
-        e,
-        ProviderEvent::ReplayAttachmentProduced(a) if a.replay_mode == ReplayMode::SignedBlock
+    assert!(events1.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ReplayAttachmentProduced(attachment) if attachment.replay_mode == ReplayMode::SignedBlock
     )));
 
     // Turn 2: feed Turn 1 assistant content + tool result + Turn 1 replay_attachments back!
@@ -428,7 +430,7 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
         constraints
             .atomic_exchange_groups
             .iter()
-            .any(|g| g == &vec![2, 3]),
+            .any(|group| group == &vec![2, 3]),
         "expected atomic exchange group [2, 3], got {:?}",
         constraints.atomic_exchange_groups
     );
@@ -436,7 +438,7 @@ async fn test_1_sse_signed_thinking_empty_text_redacted_and_verbatim_replay() {
         constraints
             .protected_spans
             .iter()
-            .any(|s| s.start_entry <= 2 && s.end_entry >= 2),
+            .any(|span| span.start_entry <= 2 && span.end_entry >= 2),
         "expected signed assistant entry 2 in protected_spans: {:?}",
         constraints.protected_spans
     );
@@ -495,7 +497,7 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
     for turn in 1..=4u64 {
         messages.push(msg(
             entry_id,
-            entry_id.checked_sub(1).filter(|&p| p > 0),
+            entry_id.checked_sub(1).filter(|&parent| parent > 0),
             turn,
             MessageRole::User,
             vec![ContentBlock::Text {
@@ -596,8 +598,8 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
     assert!(encoded.cache_plan.lookback_bridge_placed);
 
     // Verify system[0], tools[1], historical pre-batch user message, and trailing tool_result all got cache_control!
-    assert!(locations.iter().any(|l| l == "system[0]"));
-    assert!(locations.iter().any(|l| l == "tools[1]"));
+    assert!(locations.iter().any(|location| location == "system[0]"));
+    assert!(locations.iter().any(|location| location == "tools[1]"));
     let msg_bps: Vec<_> = encoded
         .cache_plan
         .breakpoints
@@ -615,8 +617,7 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
     // Gap between historical warm prefix breakpoint and continuation edge exceeds CACHE_LOOKBACK_BLOCKS!
     assert!(
         (msg_bps[1].2 - msg_bps[0].2) as usize > CACHE_LOOKBACK_BLOCKS,
-        "expected bridge gap > 20 blocks across parallel tool batch, got {:?}",
-        msg_bps
+        "expected bridge gap > 20 blocks across parallel tool batch, got {msg_bps:?}"
     );
     // Historical breakpoint sits on the pre-batch user message (index 8) so the prior warm prefix hits!
     assert_eq!(msg_bps[0].0, 8);
@@ -629,7 +630,7 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
         encoded
             .required_betas
             .iter()
-            .any(|b| b == EXTENDED_CACHE_TTL_BETA)
+            .any(|beta| beta == EXTENDED_CACHE_TTL_BETA)
     );
     assert_eq!(
         encoded.body["system"][0]["cache_control"],
@@ -654,7 +655,7 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
         constraints
             .atomic_exchange_groups
             .iter()
-            .any(|g| g == &vec![assistant_batch_entry, tool_batch_entry])
+            .any(|group| group == &vec![assistant_batch_entry, tool_batch_entry])
     );
 }
 
@@ -687,8 +688,8 @@ async fn test_3_signed_compaction_verbatim_tool_changes_and_foreign_attachment_i
     let turn2_json = r#"{"id":"msg_after_cmp","type":"message","role":"assistant","content":[{"type":"text","text":"Continuing from compaction."}],"stop_reason":"end_turn","usage":{"input_tokens":800,"output_tokens":15}}"#;
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(&compaction_sse),
-        json_ok_raw(turn2_json),
+        Ok(sse_ok(&compaction_sse)),
+        Ok(json_ok_raw(turn2_json)),
     ]));
     let provider = AnthropicMessagesProvider::new(default_config(), broker.clone()).unwrap();
 
@@ -717,7 +718,7 @@ async fn test_3_signed_compaction_verbatim_tool_changes_and_foreign_attachment_i
     let comp_att = res1
         .replay_attachments
         .iter()
-        .find(|a| a.replay_mode == ReplayMode::NativeCompaction)
+        .find(|attachment| attachment.replay_mode == ReplayMode::NativeCompaction)
         .expect("expected NativeCompaction ReplayAttachment")
         .clone();
 
@@ -782,8 +783,8 @@ async fn test_3_signed_compaction_verbatim_tool_changes_and_foreign_attachment_i
     assert_eq!(res2.response_id.as_deref(), Some("msg_after_cmp"));
 
     let captured = broker.captured();
-    let req2 = &captured[1];
-    let raw_body = std::str::from_utf8(&req2.body).unwrap();
+    let replay_request = &captured[1];
+    let raw_body = std::str::from_utf8(&replay_request.body).unwrap();
 
     // Exact verbatim compaction + unsorted `tool_changes` bytes MUST be preserved byte-for-byte!
     assert!(
@@ -791,7 +792,7 @@ async fn test_3_signed_compaction_verbatim_tool_changes_and_foreign_attachment_i
         "verbatim compaction block with unsorted tool_changes was mutated!\nbody={raw_body}"
     );
     // Compaction beta header automatically enabled when replaying signed compaction!
-    let beta_hdr = req2
+    let beta_hdr = replay_request
         .headers
         .get("anthropic-beta")
         .expect("expected anthropic-beta header");
@@ -926,7 +927,7 @@ async fn test_4_non_empty_error_tool_results_and_refusal_isolation() {
         "data: {\"type\":\"message_stop\"}\n\n"
     );
 
-    let broker = Arc::new(MockHttpBroker::new(vec![sse_ok(refusal_sse)]));
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(refusal_sse))]));
     let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
     let plan = base_plan(
         1,
@@ -953,14 +954,14 @@ async fn test_4_non_empty_error_tool_results_and_refusal_isolation() {
         "refusal content leaked into canonical replay: {:?}",
         result.assistant_content
     );
-    assert!(result.tool_calls.is_empty());
+    assert_eq!(result.tool_calls, [] as [ToolCallSpec; 0]);
     assert!(
         !events
             .iter()
-            .any(|e| matches!(e, ProviderEvent::ToolCallProposed(_))),
+            .any(|event| matches!(event, ProviderEvent::ToolCallProposed(_))),
         "refused turn MUST NOT propose client tool calls"
     );
-    let refusal_ev = events.iter().find_map(|e| match e {
+    let refusal_ev = events.iter().find_map(|event| match event {
         ProviderEvent::RefusalDiagnostic {
             message,
             provider_code,
@@ -1016,8 +1017,8 @@ async fn test_5_b4_duplicate_and_missing_tool_use_id_rejected_before_execution()
     );
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        sse_ok(dup_sse),
-        sse_ok(empty_id_sse),
+        Ok(sse_ok(dup_sse)),
+        Ok(sse_ok(empty_id_sse)),
     ]));
     let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
 
@@ -1058,8 +1059,8 @@ async fn test_5_b4_duplicate_and_missing_tool_use_id_rejected_before_execution()
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!events1.iter().any(|e| matches!(
-        e,
+    assert!(!events1.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 
@@ -1085,8 +1086,8 @@ async fn test_5_b4_duplicate_and_missing_tool_use_id_rejected_before_execution()
         }
         other => panic!("expected MalformedNativeCorrelation, got {other:?}"),
     }
-    assert!(!events2.iter().any(|e| matches!(
-        e,
+    assert!(!events2.iter().any(|event| matches!(
+        event,
         ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
     )));
 }
@@ -1143,8 +1144,8 @@ async fn test_6_brokered_auth_redirect_policy_and_manifest_validation() {
     //    live fencing epochs, and ZERO raw key headers in request!
     let ok_json = r#"{"id":"msg_auth_01","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#;
     let broker = Arc::new(MockHttpBroker::new(vec![
-        json_ok_raw(ok_json),
-        json_ok_raw(ok_json),
+        Ok(json_ok_raw(ok_json)),
+        Ok(json_ok_raw(ok_json)),
     ]));
     let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
         lease_epoch: LeaseEpoch::new(7),
@@ -1307,8 +1308,8 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![
-        json_ok_raw(&json_turn1),
-        sse_ok(err_sse),
+        Ok(json_ok_raw(&json_turn1)),
+        Ok(sse_ok(err_sse)),
         http_429,
     ]));
     let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
@@ -1414,9 +1415,9 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
     assert!(matches!(
         err_sse_res,
         AnthropicError::ProviderResponseFailed {
-            code: Some(ref c),
+            code: Some(ref code),
             ..
-        } if c == "overloaded_error"
+        } if code == "overloaded_error"
     ));
 
     // HTTP 429 handling
@@ -1444,9 +1445,9 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
         err_http_res,
         AnthropicError::HttpStatus {
             status: 429,
-            provider_code: Some(ref c),
+            provider_code: Some(ref code),
             ..
-        } if c == "rate_limit_error"
+        } if code == "rate_limit_error"
     ));
 }
 
@@ -1556,7 +1557,7 @@ async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         .expect_err("oversize Anthropic SSE line must be rejected");
     assert!(matches!(
         err_line,
-        AnthropicError::MalformedResponse(ref m) if m.contains("line length")
+        AnthropicError::MalformedResponse(ref message) if message.contains("line length")
     ));
 
     let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
@@ -1566,7 +1567,7 @@ async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         .expect_err("oversize Anthropic SSE body must be rejected");
     assert!(matches!(
         err_body,
-        AnthropicError::MalformedResponse(ref m) if m.contains("body length")
+        AnthropicError::MalformedResponse(ref message) if message.contains("body length")
     ));
 
     // 9D: Mixed CRLF/LF/CR SSE stream parses cleanly without allocating `.replace()` copies.

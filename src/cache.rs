@@ -185,7 +185,7 @@ pub fn plan_cache_breakpoints(
         Vec::with_capacity(messages.len());
 
     let ack_set: Option<HashSet<u64>> = acknowledged_entries
-        .filter(|e| !e.is_empty())
+        .filter(|entries| !entries.is_empty())
         .map(|entries| entries.iter().copied().collect());
     let mut ack_boundary_candidate: Option<MsgCacheableCandidate> = None;
 
@@ -250,12 +250,15 @@ pub fn plan_cache_breakpoints(
     let msg_budget = MAX_CACHE_BREAKPOINTS.saturating_sub(breakpoints.len());
     let mut lookback_bridge_placed = false;
 
-    if msg_budget > 0 && !all_msg_cacheable.is_empty() {
+    if let (true, Some(&oldest), Some(&tail)) = (
+        msg_budget > 0,
+        all_msg_cacheable.first(),
+        all_msg_cacheable.last(),
+    ) {
         let mut selected_msg_cands: Vec<MsgCacheableCandidate> = Vec::with_capacity(msg_budget);
         let mut selected_positions: HashSet<u32> = HashSet::new();
 
         // Continuation edge: always anchor the newest cacheable block to write the latest turn.
-        let tail = *all_msg_cacheable.last().expect("non-empty verified");
         selected_msg_cands.push(tail);
         selected_positions.insert(tail.flat_pos);
         warm_boundaries.insert(tail.flat_pos);
@@ -290,7 +293,7 @@ pub fn plan_cache_breakpoints(
                     if selected_positions.insert(target_anchor.flat_pos) {
                         selected_msg_cands.push(target_anchor);
                         warm_boundaries.insert(target_anchor.flat_pos);
-                        let first_msg_pos = all_msg_cacheable[0].flat_pos;
+                        let first_msg_pos = oldest.flat_pos;
                         if (tail.flat_pos.saturating_sub(first_msg_pos) as usize)
                             > CACHE_LOOKBACK_BLOCKS
                         {
@@ -318,7 +321,7 @@ pub fn plan_cache_breakpoints(
         }
 
         // Order message breakpoints monotonically by flat block position.
-        selected_msg_cands.sort_by_key(|c| c.flat_pos);
+        selected_msg_cands.sort_by_key(|cand| cand.flat_pos);
         for cand in selected_msg_cands {
             if breakpoints.len() >= MAX_CACHE_BREAKPOINTS {
                 break;
@@ -361,11 +364,14 @@ fn choose_historical_warm_prefix(
     //    exact cache read hit even if the parallel tool batch added 30+ blocks.
     let trailing_exchange_start = find_trailing_exchange_start(messages, tail.message_index);
     if let Some(start_idx) = trailing_exchange_start {
-        for m_idx in (0..start_idx).rev() {
-            if let Some(cand) = last_cacheable_per_msg[m_idx] {
-                if cand.flat_pos < tail.flat_pos {
-                    return Some(cand);
-                }
+        for &cand in last_cacheable_per_msg
+            .iter()
+            .take(start_idx)
+            .rev()
+            .flatten()
+        {
+            if cand.flat_pos < tail.flat_pos {
+                return Some(cand);
             }
         }
     }
@@ -378,15 +384,13 @@ fn choose_historical_warm_prefix(
         return Some(within);
     }
 
-    for m_idx in (0..tail.message_index).rev() {
-        if let Some(cand) = last_cacheable_per_msg[m_idx] {
-            if cand.flat_pos < tail.flat_pos {
-                return Some(cand);
-            }
-        }
-    }
-
-    None
+    last_cacheable_per_msg
+        .iter()
+        .take(tail.message_index)
+        .rev()
+        .flatten()
+        .find(|candidate| candidate.flat_pos < tail.flat_pos)
+        .copied()
 }
 
 /// If `tail_msg_idx` is a `user` message carrying `tool_result` blocks immediately preceded
@@ -398,11 +402,13 @@ fn find_trailing_exchange_start(
 ) -> Option<usize> {
     let tail_msg = messages.get(tail_msg_idx)?;
     if tail_msg.role == "user" && message_has_block_type(tail_msg, "tool_result") {
-        if tail_msg_idx > 0 {
-            let prev = &messages[tail_msg_idx - 1];
-            if prev.role == "assistant" && message_has_block_type(prev, "tool_use") {
-                return Some(tail_msg_idx - 1);
-            }
+        let preceding_call = tail_msg_idx.checked_sub(1).filter(|&idx| {
+            messages.get(idx).is_some_and(|prev| {
+                prev.role == "assistant" && message_has_block_type(prev, "tool_use")
+            })
+        });
+        if preceding_call.is_some() {
+            return preceding_call;
         }
     }
     if tail_msg.role == "assistant" && message_has_block_type(tail_msg, "tool_use") {
@@ -412,7 +418,7 @@ fn find_trailing_exchange_start(
 }
 
 fn message_has_block_type(msg: &EncodedWireMessage, expected_type: &str) -> bool {
-    msg.content.iter().any(|b| match b {
+    msg.content.iter().any(|block| match block {
         EncodedWireBlock::CacheableJson(val) => {
             val.get("type").and_then(Value::as_str) == Some(expected_type)
         }
@@ -427,17 +433,22 @@ fn choose_checkpoint_within_lookback(
     last_cacheable_per_msg: &[Option<MsgCacheableCandidate>],
     tail: MsgCacheableCandidate,
 ) -> Option<MsgCacheableCandidate> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "CACHE_LOOKBACK_BLOCKS is the constant 20"
+    )]
     let lookback_floor = tail.flat_pos.saturating_sub(CACHE_LOOKBACK_BLOCKS as u32);
     let mut best_in_window: Option<MsgCacheableCandidate> = None;
 
-    for (m_idx, msg) in messages.iter().enumerate() {
-        if m_idx >= tail.message_index {
-            break;
-        }
+    for (msg, &last_cacheable) in messages
+        .iter()
+        .zip(last_cacheable_per_msg)
+        .take(tail.message_index)
+    {
         if !msg.is_exchange_boundary {
             continue;
         }
-        if let Some(cand) = last_cacheable_per_msg[m_idx] {
+        if let Some(cand) = last_cacheable {
             if cand.flat_pos < tail.flat_pos && cand.flat_pos >= lookback_floor {
                 // Earliest exchange boundary still reachable within 20 blocks of `tail`
                 // provides the deepest warm prefix cache hit!
@@ -450,7 +461,10 @@ fn choose_checkpoint_within_lookback(
     best_in_window
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private helper threading the planner's mutable selection state"
+)]
 fn fill_additional_checkpoints(
     messages: &[EncodedWireMessage],
     last_cacheable_per_msg: &[Option<MsgCacheableCandidate>],
@@ -465,37 +479,42 @@ fn fill_additional_checkpoints(
     // try to insert an intermediate bridge point (e.g., first cacheable block of the tool_result
     // message or an intermediate exchange boundary).
     while selected.len() < msg_budget {
-        selected.sort_by_key(|c| c.flat_pos);
+        selected.sort_by_key(|cand| cand.flat_pos);
         let mut inserted = false;
 
         // Check gaps from newest to oldest.
         for pair in selected.windows(2).rev() {
-            let left = pair[0];
-            let right = pair[1];
+            let &[left, right] = pair else {
+                continue;
+            };
             let gap = right.flat_pos.saturating_sub(left.flat_pos) as usize;
             if gap > CACHE_LOOKBACK_BLOCKS {
                 // Prefer an exchange boundary or first cacheable block of a message strictly inside (left, right).
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "CACHE_LOOKBACK_BLOCKS is the constant 20"
+                )]
                 let target_pos = right
                     .flat_pos
                     .saturating_sub((CACHE_LOOKBACK_BLOCKS as u32) / 2);
                 let mut best: Option<MsgCacheableCandidate> = None;
                 let mut best_dist = u32::MAX;
 
-                for m_idx in left.message_index..=right.message_index {
-                    for cand_opt in [
-                        last_cacheable_per_msg[m_idx],
-                        first_cacheable_per_msg[m_idx],
-                    ] {
-                        if let Some(cand) = cand_opt {
-                            if cand.flat_pos > left.flat_pos
-                                && cand.flat_pos < right.flat_pos
-                                && !selected_positions.contains(&cand.flat_pos)
-                            {
-                                let dist = cand.flat_pos.abs_diff(target_pos);
-                                if dist < best_dist {
-                                    best_dist = dist;
-                                    best = Some(cand);
-                                }
+                for (&last_cacheable, &first_cacheable) in last_cacheable_per_msg
+                    .iter()
+                    .zip(first_cacheable_per_msg)
+                    .take(right.message_index + 1)
+                    .skip(left.message_index)
+                {
+                    for cand in [last_cacheable, first_cacheable].into_iter().flatten() {
+                        if cand.flat_pos > left.flat_pos
+                            && cand.flat_pos < right.flat_pos
+                            && !selected_positions.contains(&cand.flat_pos)
+                        {
+                            let dist = cand.flat_pos.abs_diff(target_pos);
+                            if dist < best_dist {
+                                best_dist = dist;
+                                best = Some(cand);
                             }
                         }
                     }
@@ -514,13 +533,13 @@ fn fill_additional_checkpoints(
 
         if !inserted {
             // Next, try earlier exchange boundaries before the earliest selected checkpoint.
-            let earliest_pos = selected.first().map_or(0, |c| c.flat_pos);
+            let earliest_pos = selected.first().map_or(0, |cand| cand.flat_pos);
             let mut earlier_boundary: Option<MsgCacheableCandidate> = None;
-            for (m_idx, msg) in messages.iter().enumerate().rev() {
+            for (msg, &last_cacheable) in messages.iter().zip(last_cacheable_per_msg).rev() {
                 if !msg.is_exchange_boundary {
                     continue;
                 }
-                if let Some(cand) = last_cacheable_per_msg[m_idx] {
+                if let Some(cand) = last_cacheable {
                     if cand.flat_pos < earliest_pos && !selected_positions.contains(&cand.flat_pos)
                     {
                         earlier_boundary = Some(cand);
@@ -604,7 +623,7 @@ pub fn apply_cache_breakpoints(
             } => {
                 if let Some(EncodedWireBlock::CacheableJson(val)) = messages
                     .get_mut(message_index)
-                    .and_then(|m| m.content.get_mut(block_index))
+                    .and_then(|msg| msg.content.get_mut(block_index))
                 {
                     if is_cacheable_json_block(val) {
                         if let Some(obj) = val.as_object_mut() {
@@ -639,7 +658,7 @@ pub fn compute_projection_constraints(
             let host_calls: Vec<_> = msg
                 .content
                 .iter()
-                .filter_map(|b| match b {
+                .filter_map(|block| match block {
                     ContentBlock::ToolCall(spec)
                         if spec.execution_owner == ExecutionOwner::Host =>
                     {
@@ -693,7 +712,7 @@ pub fn compute_projection_constraints(
     let entry_to_index: HashMap<u64, usize> = messages
         .iter()
         .enumerate()
-        .map(|(i, m)| (m.entry_id, i))
+        .map(|(index, msg)| (msg.entry_id, index))
         .collect();
 
     let mut leading_sys_end: Option<usize> = None;
@@ -705,12 +724,15 @@ pub fn compute_projection_constraints(
             break;
         }
     }
-    if let Some(end_idx) = leading_sys_end {
+    if let (Some(first_msg), Some(end_msg)) = (
+        messages.first(),
+        leading_sys_end.and_then(|idx| messages.get(idx)),
+    ) {
         push_unique_span(
             &mut protected_spans,
             SpanRange {
-                start_entry: messages[0].entry_id,
-                end_entry: messages[end_idx].entry_id,
+                start_entry: first_msg.entry_id,
+                end_entry: end_msg.entry_id,
             },
         );
     }
@@ -745,9 +767,9 @@ pub fn compute_projection_constraints(
     // Also protect any assistant message carrying signed Reasoning blocks directly.
     for (idx, msg) in messages.iter().enumerate() {
         if msg.role == MessageRole::Assistant
-            && msg.content.iter().any(|b| {
+            && msg.content.iter().any(|block| {
                 matches!(
-                    b,
+                    block,
                     ContentBlock::Reasoning {
                         signature: Some(sig),
                         ..
@@ -865,22 +887,19 @@ fn estimate_plan_token_cost(config: &AnthropicMessagesConfig, plan: &ProviderReq
     for msg in &plan.messages {
         for block in &msg.content {
             match block {
-                ContentBlock::Text { text } => {
-                    total_bytes = total_bytes.saturating_add(text.len() as u64);
-                }
-                ContentBlock::Reasoning { text, .. } => {
+                ContentBlock::Text { text } | ContentBlock::Reasoning { text, .. } => {
                     total_bytes = total_bytes.saturating_add(text.len() as u64);
                 }
                 ContentBlock::ToolCall(spec) => {
                     total_bytes = total_bytes.saturating_add(spec.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&spec.arguments_json) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(encoded) = serde_json::to_string(&spec.arguments_json) {
+                        total_bytes = total_bytes.saturating_add(encoded.len() as u64);
                     }
                 }
                 ContentBlock::ToolResult(res) => {
                     total_bytes = total_bytes.saturating_add(res.tool_name.len() as u64);
-                    if let Ok(s) = serde_json::to_string(&res.outcome) {
-                        total_bytes = total_bytes.saturating_add(s.len() as u64);
+                    if let Ok(encoded) = serde_json::to_string(&res.outcome) {
+                        total_bytes = total_bytes.saturating_add(encoded.len() as u64);
                     }
                 }
                 ContentBlock::ImageRef { media_type, .. } => {
@@ -890,8 +909,8 @@ fn estimate_plan_token_cost(config: &AnthropicMessagesConfig, plan: &ProviderReq
                     media_type, label, ..
                 } => {
                     total_bytes = total_bytes.saturating_add(media_type.len() as u64);
-                    if let Some(l) = label {
-                        total_bytes = total_bytes.saturating_add(l.len() as u64);
+                    if let Some(label_text) = label {
+                        total_bytes = total_bytes.saturating_add(label_text.len() as u64);
                     }
                 }
                 ContentBlock::Redacted { reason, .. } => {
@@ -905,8 +924,8 @@ fn estimate_plan_token_cost(config: &AnthropicMessagesConfig, plan: &ProviderReq
         total_bytes = total_bytes
             .saturating_add(tool.tool_id.len() as u64)
             .saturating_add(tool.description.len() as u64);
-        if let Ok(s) = serde_json::to_string(&tool.input_schema_json) {
-            total_bytes = total_bytes.saturating_add(s.len() as u64);
+        if let Ok(encoded) = serde_json::to_string(&tool.input_schema_json) {
+            total_bytes = total_bytes.saturating_add(encoded.len() as u64);
         }
     }
 

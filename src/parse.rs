@@ -46,9 +46,9 @@ pub struct ParseContext {
 /// Determine whether an HTTP response should be parsed as Server-Sent Events (SSE)
 /// versus non-streaming JSON fallback.
 pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool {
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("content-type") {
-            let lower = v.to_ascii_lowercase();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            let lower = value.to_ascii_lowercase();
             if lower.contains("text/event-stream") {
                 return true;
             }
@@ -57,10 +57,7 @@ pub fn is_sse_response(headers: &BTreeMap<String, String>, body: &[u8]) -> bool 
             }
         }
     }
-    let rest = body
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map_or(&[][..], |pos| &body[pos..]);
+    let rest = body.trim_ascii_start();
     !rest.starts_with(b"{")
         && (rest.starts_with(b"event:") || rest.starts_with(b"data:") || rest.starts_with(b":"))
 }
@@ -157,29 +154,29 @@ impl UsageAccumulator {
                 self.cache_creation_input_tokens = write;
             }
         } else {
-            if let Some(v) = val.get("input_tokens").and_then(Value::as_u64) {
-                self.uncached_input_tokens = v;
+            if let Some(tokens) = val.get("input_tokens").and_then(Value::as_u64) {
+                self.uncached_input_tokens = tokens;
             }
-            if let Some(v) = val
+            if let Some(tokens) = val
                 .get("cache_creation_input_tokens")
                 .and_then(Value::as_u64)
             {
-                self.cache_creation_input_tokens = v;
+                self.cache_creation_input_tokens = tokens;
             }
-            if let Some(v) = val.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                self.cache_read_input_tokens = v;
+            if let Some(tokens) = val.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                self.cache_read_input_tokens = tokens;
             }
-            if let Some(v) = val.get("output_tokens").and_then(Value::as_u64) {
-                self.output_tokens = v;
+            if let Some(tokens) = val.get("output_tokens").and_then(Value::as_u64) {
+                self.output_tokens = tokens;
             }
         }
 
-        if let Some(v) = val
+        if let Some(tokens) = val
             .pointer("/output_tokens_details/thinking_tokens")
             .or_else(|| val.pointer("/output_tokens_details/reasoning_tokens"))
             .and_then(Value::as_u64)
         {
-            self.reasoning_tokens = v;
+            self.reasoning_tokens = tokens;
         }
     }
 
@@ -253,8 +250,8 @@ pub async fn parse_messages_stream(
         )));
     }
 
-    let text = std::str::from_utf8(sse_bytes).map_err(|e| {
-        AnthropicError::MalformedResponse(format!("SSE body is not valid UTF-8: {e}"))
+    let text = std::str::from_utf8(sse_bytes).map_err(|error| {
+        AnthropicError::MalformedResponse(format!("SSE body is not valid UTF-8: {error}"))
     })?;
 
     let mut acc = StreamAccumulator::default();
@@ -303,8 +300,7 @@ pub async fn parse_messages_stream(
             current_frame_bytes = current_frame_bytes.saturating_add(added);
             if current_frame_bytes > MAX_SSE_LINE_BYTES {
                 return Err(AnthropicError::MalformedResponse(format!(
-                    "Anthropic SSE frame data length {} exceeds maximum allowed {} bytes",
-                    current_frame_bytes, MAX_SSE_LINE_BYTES
+                    "Anthropic SSE frame data length {current_frame_bytes} exceeds maximum allowed {MAX_SSE_LINE_BYTES} bytes"
                 )));
             }
             current_data_lines.push(data);
@@ -343,8 +339,8 @@ async fn process_sse_frame(
     if data_lines.is_empty() {
         return Ok(false);
     }
-    let raw_data: Cow<'_, str> = if data_lines.len() == 1 {
-        Cow::Borrowed(data_lines[0])
+    let raw_data: Cow<'_, str> = if let &[line] = data_lines {
+        Cow::Borrowed(line)
     } else {
         Cow::Owned(data_lines.join("\n"))
     };
@@ -356,8 +352,8 @@ async fn process_sse_frame(
         return Ok(true);
     }
 
-    let payload: Value = serde_json::from_str(trimmed).map_err(|e| {
-        AnthropicError::MalformedResponse(format!("invalid Anthropic SSE JSON frame: {e}"))
+    let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
+        AnthropicError::MalformedResponse(format!("invalid Anthropic SSE JSON frame: {error}"))
     })?;
     acc.seen_any_event = true;
 
@@ -367,6 +363,10 @@ async fn process_sse_frame(
         .or(sse_event_name)
         .unwrap_or_default();
 
+    #[expect(
+        clippy::match_same_arms,
+        reason = "known no-op events stay listed apart from the forward-compatible fallback"
+    )]
     match event_type {
         "ping" => {
             // Keepalive event; acknowledge only when message_start or content arrives.
@@ -377,7 +377,7 @@ async fn process_sse_frame(
                 if let Some(id) = msg
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|text| !text.trim().is_empty())
                 {
                     acc.response_id = Some(id.to_owned());
                 }
@@ -391,14 +391,15 @@ async fn process_sse_frame(
         "content_block_start" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             // Capture the EXACT raw JSON substring of `content_block` without reformatting!
-            let env: ContentBlockStartEnvelope = serde_json::from_str(trimmed).map_err(|e| {
-                AnthropicError::MalformedResponse(format!(
-                    "malformed content_block_start frame: {e}"
-                ))
-            })?;
+            let env: ContentBlockStartEnvelope =
+                serde_json::from_str(trimmed).map_err(|error| {
+                    AnthropicError::MalformedResponse(format!(
+                        "malformed content_block_start frame: {error}"
+                    ))
+                })?;
             let index = env
                 .index
-                .unwrap_or_else(|| acc.blocks.keys().next_back().map_or(0, |k| k + 1));
+                .unwrap_or_else(|| acc.blocks.keys().next_back().map_or(0, |last| last + 1));
             let Some(raw_block_box) = env.content_block else {
                 return Err(AnthropicError::MalformedResponse(
                     "content_block_start missing content_block".to_owned(),
@@ -412,7 +413,7 @@ async fn process_sse_frame(
             let index = payload
                 .get("index")
                 .and_then(Value::as_u64)
-                .map(|v| v as usize)
+                .and_then(|value| usize::try_from(value).ok())
                 .ok_or_else(|| {
                     AnthropicError::MalformedResponse(
                         "content_block_delta missing index".to_owned(),
@@ -550,7 +551,7 @@ async fn process_sse_frame(
                 if let Some(reason) = delta.get("stop_reason").and_then(Value::as_str) {
                     acc.stop_reason = Some(reason.to_owned());
                 }
-                if let Some(details) = delta.get("stop_details").filter(|v| !v.is_null()) {
+                if let Some(details) = delta.get("stop_details").filter(|value| !value.is_null()) {
                     acc.stop_details = Some(details.clone());
                 }
             }
@@ -593,8 +594,8 @@ pub async fn parse_messages_body(
             MAX_SSE_BODY_BYTES
         )));
     }
-    let env: MessagesBodyEnvelope = serde_json::from_slice(json_bytes).map_err(|e| {
-        AnthropicError::MalformedResponse(format!("invalid Anthropic JSON body: {e}"))
+    let env: MessagesBodyEnvelope = serde_json::from_slice(json_bytes).map_err(|error| {
+        AnthropicError::MalformedResponse(format!("invalid Anthropic JSON body: {error}"))
     })?;
 
     if env.r#type.as_deref() == Some("error") || (env.error.is_some() && env.content.is_none()) {
@@ -604,7 +605,7 @@ pub async fn parse_messages_body(
 
     let mut acc = StreamAccumulator {
         seen_any_event: true,
-        response_id: env.id.filter(|s| !s.trim().is_empty()),
+        response_id: env.id.filter(|text| !text.trim().is_empty()),
         stop_reason: env.stop_reason,
         stop_details: env.stop_details,
         ..StreamAccumulator::default()
@@ -633,8 +634,8 @@ async fn ingest_content_block(
     event_tx: &mpsc::Sender<ProviderEvent>,
     emit_initial_deltas: bool,
 ) -> Result<(), AnthropicError> {
-    let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|e| {
-        AnthropicError::MalformedResponse(format!("invalid content_block JSON: {e}"))
+    let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|error| {
+        AnthropicError::MalformedResponse(format!("invalid content_block JSON: {error}"))
     })?;
 
     let block_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
@@ -667,7 +668,7 @@ async fn ingest_content_block(
             let signature = parsed
                 .get("signature")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
             if emit_initial_deltas && !thinking.is_empty() {
                 send_event(
@@ -730,11 +731,11 @@ async fn ingest_content_block(
             let is_signed = parsed
                 .get("signature")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
+                .is_some_and(|text| !text.is_empty());
             let is_legacy_encrypted = parsed
                 .get("encrypted_content")
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty());
+                .is_some_and(|text| !text.is_empty());
 
             acc.blocks.insert(
                 index,
@@ -757,7 +758,10 @@ async fn ingest_content_block(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let initial_input = parsed.get("input").filter(|v| !v.is_null()).cloned();
+            let initial_input = parsed
+                .get("input")
+                .filter(|value| !value.is_null())
+                .cloned();
             acc.blocks.insert(
                 index,
                 BlockState::ToolUse(PendingToolUse {
@@ -879,15 +883,13 @@ async fn finalize_turn(
                 initial_raw_block,
                 ..
             } => {
-                let sig = signature.filter(|s| !s.is_empty());
+                let sig = signature.filter(|text| !text.is_empty());
                 if let Some(ref sig_str) = sig {
                     // Preserve signed thinking EVEN when visible thinking text is empty (`""`)!
-                    let raw_block_json = if !received_any_delta {
-                        if let Some(initial) = initial_raw_block {
-                            initial
-                        } else {
-                            build_verbatim_thinking_json(&thinking, sig_str)?
-                        }
+                    let raw_block_json = if received_any_delta {
+                        build_verbatim_thinking_json(&thinking, sig_str)?
+                    } else if let Some(initial) = initial_raw_block {
+                        initial
                     } else {
                         build_verbatim_thinking_json(&thinking, sig_str)?
                     };
@@ -934,7 +936,7 @@ async fn finalize_turn(
                     .raw_id
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|text| !text.is_empty())
                     .ok_or_else(|| AnthropicError::MalformedNativeCorrelation {
                         kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
                         logical_call_ids: vec![tu.logical_call_id],
@@ -944,12 +946,12 @@ async fn finalize_turn(
                             tu.tool_name, tu.logical_call_id
                         ),
                     })?;
-                let provider_call_id = ProviderCallId::new(native_id_str).map_err(|e| {
+                let provider_call_id = ProviderCallId::new(native_id_str).map_err(|error| {
                     AnthropicError::MalformedNativeCorrelation {
                         kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
                         logical_call_ids: vec![tu.logical_call_id],
                         native_call_id: Some(native_id_str.to_owned()),
-                        detail: format!("invalid native tool_use.id: {e}"),
+                        detail: format!("invalid native tool_use.id: {error}"),
                     }
                 })?;
 
@@ -981,10 +983,10 @@ async fn finalize_turn(
                 input_buf,
                 initial_input,
             } => {
-                let args = if !input_buf.trim().is_empty() {
-                    serde_json::from_str(input_buf.trim()).unwrap_or_else(|_| json!({}))
-                } else {
+                let args = if input_buf.trim().is_empty() {
                     initial_input.unwrap_or_else(|| json!({}))
+                } else {
+                    serde_json::from_str(input_buf.trim()).unwrap_or_else(|_| json!({}))
                 };
                 let spec = ToolCallSpec {
                     logical_call_id,
@@ -1049,9 +1051,9 @@ fn build_verbatim_thinking_json(
     signature: &str,
 ) -> Result<VerbatimJson, AnthropicError> {
     let thinking_quoted =
-        serde_json::to_string(thinking).map_err(|e| AnthropicError::Json(e.to_string()))?;
-    let sig_quoted =
-        serde_json::to_string(signature).map_err(|e| AnthropicError::Json(e.to_string()))?;
+        serde_json::to_string(thinking).map_err(|error| AnthropicError::Json(error.to_string()))?;
+    let sig_quoted = serde_json::to_string(signature)
+        .map_err(|error| AnthropicError::Json(error.to_string()))?;
     VerbatimJson::from_raw_json(format!(
         "{{\"type\":\"thinking\",\"thinking\":{thinking_quoted},\"signature\":{sig_quoted}}}"
     ))
@@ -1060,9 +1062,9 @@ fn build_verbatim_thinking_json(
 fn resolve_tool_use_input(tu: &PendingToolUse) -> Result<Value, AnthropicError> {
     let trimmed = tu.input_buf.trim();
     if !trimmed.is_empty() {
-        serde_json::from_str(trimmed).map_err(|e| {
+        serde_json::from_str(trimmed).map_err(|error| {
             AnthropicError::MalformedResponse(format!(
-                "invalid JSON input for tool_use `{}` ({}): {e}",
+                "invalid JSON input for tool_use `{}` ({}): {error}",
                 tu.tool_name, tu.logical_call_id
             ))
         })
@@ -1087,7 +1089,7 @@ fn validate_tool_use_batch(blocks: &BTreeMap<usize, BlockState>) -> Result<(), A
             .raw_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|text| !text.is_empty());
 
         let Some(native_id) = trimmed_opt else {
             return Err(AnthropicError::MalformedNativeCorrelation {
@@ -1163,8 +1165,8 @@ fn build_replay_attachments(
             covered_entries: ctx.covered_entries.clone(),
             blocks: signed_blocks,
         };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|e| AnthropicError::Json(e.to_string()))?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| AnthropicError::Json(error.to_string()))?;
         let payload_ref = store_verified_payload(replay_store, bytes)?;
 
         attachments.push(ReplayAttachment {
@@ -1190,8 +1192,8 @@ fn build_replay_attachments(
             is_legacy_encrypted,
             raw_compaction_block_json,
         };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|e| AnthropicError::Json(e.to_string()))?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| AnthropicError::Json(error.to_string()))?;
         let payload_ref = store_verified_payload(replay_store, bytes)?;
 
         attachments.push(ReplayAttachment {
@@ -1222,8 +1224,8 @@ fn build_replay_attachments(
             covered_entries: ctx.covered_entries.clone(),
             correlations,
         };
-        let bytes =
-            serde_json::to_vec(&payload).map_err(|e| AnthropicError::Json(e.to_string()))?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| AnthropicError::Json(error.to_string()))?;
         let payload_ref = store_verified_payload(replay_store, bytes)?;
 
         attachments.push(ReplayAttachment {
@@ -1248,16 +1250,16 @@ fn build_refusal_diagnostic(
 ) -> (String, String) {
     let default_code = stop_reason.unwrap_or("refusal").to_owned();
     let category = stop_details
-        .and_then(|d| d.get("category"))
+        .and_then(|details| details.get("category"))
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty());
+        .filter(|text| !text.trim().is_empty());
     let explanation = stop_details
-        .and_then(|d| d.get("explanation"))
+        .and_then(|details| details.get("explanation"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|text| !text.is_empty());
 
-    let code = category.map(ToOwned::to_owned).unwrap_or(default_code);
+    let code = category.map_or(default_code, ToOwned::to_owned);
 
     if let Some(expl) = explanation {
         let msg = if let Some(cat) = category {
@@ -1271,7 +1273,7 @@ fn build_refusal_diagnostic(
     // Collect any partial refusal text solely for the isolated diagnostic event (never replay).
     let partial_text: String = blocks
         .values()
-        .filter_map(|b| match b {
+        .filter_map(|block| match block {
             BlockState::Text { text } if !text.trim().is_empty() => Some(text.trim()),
             _ => None,
         })
@@ -1322,9 +1324,8 @@ fn extract_error_fields(err_val: Option<&Value>, default_msg: &str) -> (Option<S
     let message = val
         .get("message")
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(crate::error::scrub_credentials)
-        .unwrap_or_else(|| default_msg.to_owned());
+        .filter(|text| !text.trim().is_empty())
+        .map_or_else(|| default_msg.to_owned(), crate::error::scrub_credentials);
     (code, message)
 }
 
