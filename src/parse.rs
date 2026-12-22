@@ -5,36 +5,38 @@
 use std::collections::BTreeMap;
 
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ModuleId,
-    PROVIDER_ATTACHMENT_VERSION, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderTurnResult, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage,
-    ToolCallSpec, TurnId,
+    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderEvent,
+    ProviderFinishReason, ProviderTurnResult, ReplayCompatibilityKey, ToolCallSpec, TurnId,
 };
+use oms_provider_support::scrub_error_label;
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
-use oms_provider_support::{
-    NativeCall, NativeCallIdFault, check_native_call_ids, scrub_error_label,
-};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::mpsc;
 
 use crate::{
-    config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    config::LogicalCallIdAllocator,
     encode::{REDACTED_THINKING_REASON, content_layout, text_block, tool_use_block},
     error::{AnthropicError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::{
-        AnthropicCallCorrelation, AnthropicCorrelationPayload, AnthropicNativeCompactionPayload,
-        AnthropicReplyBlock, AnthropicSignedBlockKind, AnthropicSignedBlocksPayload,
-        ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock, store_verified_payload,
+        AnthropicReplyBlock, AnthropicSignedBlockKind, ReplayPayloadStore, VerbatimJson,
+        VerbatimSignedBlock,
     },
 };
 
+mod replay_attachments;
 mod stream;
+mod tool_calls;
+mod usage;
 
+use replay_attachments::build_replay_attachments;
 pub(crate) use stream::MessagesStreamParser;
 pub use stream::parse_messages_stream;
+use tool_calls::{reject_incomplete_call, resolve_tool_use_input, validate_tool_use_batch};
+use usage::UsageAccumulator;
 
-/// Contextual metadata needed to mint durable [`ReplayAttachment`]s during response parsing.
+/// Contextual metadata needed to mint durable [`oms_contracts::ReplayAttachment`]s during
+/// response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseContext {
     pub turn_id: TurnId,
@@ -84,98 +86,6 @@ struct PendingToolUse {
     initial_input: Option<Value>,
     /// All arguments have arrived.
     is_complete: bool,
-}
-
-#[derive(Debug, Default)]
-struct UsageAccumulator {
-    seen: bool,
-    uncached_input_tokens: u64,
-    cache_creation_input_tokens: u64,
-    cache_read_input_tokens: u64,
-    output_tokens: u64,
-    reasoning_tokens: u64,
-}
-
-impl UsageAccumulator {
-    fn ingest(&mut self, val: &Value) {
-        if !val.is_object() {
-            return;
-        }
-        self.seen = true;
-
-        // On compaction responses, sum across sampling iterations when `iterations` includes
-        // a `"compaction"` iteration (per Anthropic billing semantics).
-        if let Some(iterations) = val.get("iterations").and_then(Value::as_array) {
-            if iterations
-                .iter()
-                .any(|it| it.get("type").and_then(Value::as_str) == Some("compaction"))
-            {
-                let mut inp = 0u64;
-                let mut out = 0u64;
-                let mut read = 0u64;
-                let mut write = 0u64;
-                for it in iterations {
-                    inp = inp.saturating_add(
-                        it.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    );
-                    out = out.saturating_add(
-                        it.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    );
-                    read = read.saturating_add(
-                        it.get("cache_read_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
-                    write = write.saturating_add(
-                        it.get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
-                }
-                self.uncached_input_tokens = inp;
-                self.output_tokens = out;
-                self.cache_read_input_tokens = read;
-                self.cache_creation_input_tokens = write;
-            }
-        } else {
-            if let Some(tokens) = val.get("input_tokens").and_then(Value::as_u64) {
-                self.uncached_input_tokens = tokens;
-            }
-            if let Some(tokens) = val
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-            {
-                self.cache_creation_input_tokens = tokens;
-            }
-            if let Some(tokens) = val.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                self.cache_read_input_tokens = tokens;
-            }
-            if let Some(tokens) = val.get("output_tokens").and_then(Value::as_u64) {
-                self.output_tokens = tokens;
-            }
-        }
-
-        if let Some(tokens) = val
-            .pointer("/output_tokens_details/thinking_tokens")
-            .or_else(|| val.pointer("/output_tokens_details/reasoning_tokens"))
-            .and_then(Value::as_u64)
-        {
-            self.reasoning_tokens = tokens;
-        }
-    }
-
-    fn to_token_usage(&self) -> TokenUsage {
-        let total_input = self
-            .uncached_input_tokens
-            .saturating_add(self.cache_creation_input_tokens)
-            .saturating_add(self.cache_read_input_tokens);
-        TokenUsage {
-            input_tokens: total_input,
-            output_tokens: self.output_tokens,
-            cached_input_tokens: self.cache_read_input_tokens,
-            reasoning_tokens: self.reasoning_tokens,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -960,198 +870,6 @@ fn build_verbatim_thinking_json(
     VerbatimJson::from_raw_json(format!(
         "{{\"type\":\"thinking\",\"thinking\":{thinking_quoted},\"signature\":{sig_quoted}}}"
     ))
-}
-
-fn resolve_tool_use_input(tu: &PendingToolUse) -> Result<Value, AnthropicError> {
-    let trimmed = tu.input_buf.trim();
-    if !trimmed.is_empty() {
-        serde_json::from_str(trimmed).map_err(|error| {
-            AnthropicError::MalformedResponse(format!(
-                "invalid JSON input for tool_use `{}` ({}): {error}",
-                tu.tool_name, tu.logical_call_id
-            ))
-        })
-    } else if let Some(ref initial) = tu.initial_input {
-        Ok(initial.clone())
-    } else {
-        Ok(json!({}))
-    }
-}
-
-/// Refuse a reply with a call whose arguments are cut off, so that the call never runs.
-fn reject_incomplete_call(acc: &StreamAccumulator) -> Result<(), AnthropicError> {
-    let is_cut_off = matches!(
-        acc.stop_reason.as_deref(),
-        Some("max_tokens" | "model_context_window_exceeded")
-    );
-    let last_block = acc.blocks.keys().next_back();
-    for (index, block) in &acc.blocks {
-        let BlockState::ToolUse(tu) = block else {
-            continue;
-        };
-        if !tu.is_complete || (is_cut_off && Some(index) == last_block) {
-            return Err(AnthropicError::MalformedResponse(format!(
-                "the reply ended inside the arguments of tool call `{}` (stop_reason={:?}), so \
-                 no call was run",
-                scrub_error_label(&tu.tool_name),
-                acc.stop_reason
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Strictly enforce RFC-0001 B4 on all host-owned `tool_use` blocks in the batch.
-fn validate_tool_use_batch(blocks: &BTreeMap<usize, BlockState>) -> Result<(), AnthropicError> {
-    let calls = blocks.values().filter_map(|state| match state {
-        BlockState::ToolUse(tu) => Some(NativeCall {
-            logical_call_id: tu.logical_call_id,
-            native_call_id: tu.raw_id.as_deref(),
-            tool_name: &tu.tool_name,
-        }),
-        _ => None,
-    });
-    check_native_call_ids(calls).map_err(|fault| match fault {
-        NativeCallIdFault::MissingOrEmpty { call } => AnthropicError::MalformedNativeCorrelation {
-            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-            logical_call_ids: vec![call.logical_call_id],
-            native_call_id: None,
-            detail: format!(
-                "host-owned tool_use `{}` assigned {} has missing or empty native id; batch rejected before execution",
-                scrub_error_label(call.tool_name),
-                call.logical_call_id
-            ),
-        },
-        NativeCallIdFault::Invalid {
-            call,
-            native_call_id,
-            error,
-        } => AnthropicError::MalformedNativeCorrelation {
-            kind: MalformedCorrelationKind::MissingOrEmptyToolUseId,
-            logical_call_ids: vec![call.logical_call_id],
-            native_call_id: Some(scrub_error_label(native_call_id)),
-            detail: format!(
-                "host-owned tool_use `{}` assigned {} has invalid native id: {error}",
-                scrub_error_label(call.tool_name),
-                call.logical_call_id
-            ),
-        },
-        NativeCallIdFault::Duplicate {
-            native_call_id,
-            logical_call_ids,
-        } => {
-            let native_call_id = scrub_error_label(native_call_id);
-            AnthropicError::MalformedNativeCorrelation {
-                kind: MalformedCorrelationKind::DuplicateToolUseId,
-                detail: format!(
-                    "duplicate native tool_use.id `{native_call_id}` across {} host-owned tool calls ({logical_call_ids:?}); batch rejected before execution",
-                    logical_call_ids.len()
-                ),
-                logical_call_ids,
-                native_call_id: Some(native_call_id),
-            }
-        }
-    })
-}
-
-fn build_replay_attachments(
-    ctx: &ParseContext,
-    response_id: Option<&str>,
-    (signed_blocks, layout): (Vec<VerbatimSignedBlock>, Vec<AnthropicReplyBlock>),
-    compaction_blocks: Vec<(bool, bool, VerbatimJson)>,
-    tool_calls: &[ToolCallSpec],
-    replay_store: Option<&dyn ReplayPayloadStore>,
-) -> Result<Vec<ReplayAttachment>, AnthropicError> {
-    let owner = ModuleId::new(PROVIDER_MODULE_ID)?;
-    let format_version = semver::Version::parse(PROVIDER_ATTACHMENT_VERSION)
-        .unwrap_or_else(|_| semver::Version::new(0, 1, 0));
-
-    let mut attachments: Vec<ReplayAttachment> = Vec::new();
-
-    if !signed_blocks.is_empty() {
-        let payload = AnthropicSignedBlocksPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            blocks: signed_blocks,
-            layout,
-        };
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|error| AnthropicError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:signed_blocks", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::SignedBlock,
-        });
-    }
-
-    for (idx, (is_signed, is_legacy_encrypted, raw_compaction_block_json)) in
-        compaction_blocks.into_iter().enumerate()
-    {
-        let payload = AnthropicNativeCompactionPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            is_signed,
-            is_legacy_encrypted,
-            raw_compaction_block_json,
-        };
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|error| AnthropicError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner: owner.clone(),
-            format_version: format_version.clone(),
-            scope: format!("turn:{}:native_compaction:{idx}", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::NativeCompaction,
-        });
-    }
-
-    if !tool_calls.is_empty() {
-        let correlations: Vec<AnthropicCallCorrelation> = tool_calls
-            .iter()
-            .map(|tc| AnthropicCallCorrelation {
-                logical_call_id: tc.logical_call_id,
-                provider_call_id: tc.provider_call_id.clone(),
-                execution_owner: tc.execution_owner,
-                tool_name: tc.tool_name.clone(),
-            })
-            .collect();
-        let payload = AnthropicCorrelationPayload {
-            response_id: response_id.map(ToOwned::to_owned),
-            turn_id: ctx.turn_id,
-            covered_entries: ctx.covered_entries.clone(),
-            correlations,
-        };
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|error| AnthropicError::Json(error.to_string()))?;
-        let payload_ref = store_verified_payload(replay_store, bytes)?;
-
-        attachments.push(ReplayAttachment {
-            owner,
-            format_version,
-            scope: format!("turn:{}:correlation_metadata", ctx.turn_id.as_u64()),
-            covered_entries: ctx.covered_entries.clone(),
-            base_projection_digest: ctx.base_projection_digest.clone(),
-            compatibility_key: ctx.compatibility_key.clone(),
-            payload_ref,
-            replay_mode: ReplayMode::CorrelationMetadata,
-        });
-    }
-
-    Ok(attachments)
 }
 
 fn build_refusal_diagnostic(
