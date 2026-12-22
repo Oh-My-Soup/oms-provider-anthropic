@@ -11,7 +11,7 @@ pub use oms_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::AnthropicError;
+use crate::{error::AnthropicError, thinking::AnthropicEffort};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-anthropic";
@@ -37,7 +37,7 @@ pub const DEFAULT_ENCODING_REV: &str = "messages-v1";
 /// Default `max_tokens` ceiling required by Anthropic Messages API.
 pub const DEFAULT_MAX_TOKENS: u32 = 8_192;
 
-/// Default per-request HTTP timeout in milliseconds.
+/// Default for [`AnthropicMessagesConfig::timeout_ms`].
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 
 /// Anthropic beta token for interleaved extended thinking.
@@ -115,6 +115,9 @@ pub struct AnthropicThinkingConfig {
     /// Whether to advertise the interleaved-thinking beta header.
     #[serde(default = "default_true")]
     pub interleaved: bool,
+    /// Effort level sent with thinking (`output_config.effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<AnthropicEffort>,
 }
 
 impl AnthropicThinkingConfig {
@@ -124,6 +127,18 @@ impl AnthropicThinkingConfig {
             enabled: true,
             budget_tokens: Some(budget_tokens),
             interleaved: true,
+            effort: None,
+        }
+    }
+
+    /// Construct adaptive thinking. Claude decides how much to think, and thinks between tool
+    /// calls without a beta header.
+    pub const fn adaptive(effort: AnthropicEffort) -> Self {
+        Self {
+            enabled: true,
+            budget_tokens: None,
+            interleaved: false,
+            effort: Some(effort),
         }
     }
 }
@@ -148,7 +163,7 @@ pub struct AnthropicMessagesConfig {
     /// `anthropic-version` header value (defaults to `"2023-06-01"`).
     #[serde(default = "default_anthropic_version")]
     pub anthropic_version: String,
-    /// Model compatibility class scoped into [`ReplayCompatibilityKey`].
+    /// Compatibility class scoped into [`ReplayCompatibilityKey`] together with the model family.
     pub compat_class: String,
     /// Encoding revision scoped into [`ReplayCompatibilityKey`].
     pub encoding_rev: String,
@@ -177,7 +192,7 @@ pub struct AnthropicMessagesConfig {
     /// Defaults to [`RedirectPolicy::DenyAll`] (fail closed).
     #[serde(default)]
     pub redirect_policy: RedirectPolicy,
-    /// Request timeout in milliseconds passed to the HTTP broker.
+    /// Longest wait for the response headers and for each next part of the body, in milliseconds.
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     /// Whether to request SSE streaming (`"stream": true`).
@@ -371,15 +386,34 @@ impl AnthropicMessagesConfig {
     }
 
     /// Derive the full [`ReplayCompatibilityKey`] scoping durable `ReplayAttachment`s
-    /// (signed thinking, redacted thinking, native compaction, and call correlations).
+    /// (signed thinking, redacted thinking, native compaction, and call correlations) of the
+    /// configured model.
     pub fn compatibility_key(&self) -> ReplayCompatibilityKey {
+        self.compatibility_key_for_model(&self.model)
+    }
+
+    /// Derive the [`ReplayCompatibilityKey`] for `model`, which a request plan can choose.
+    pub fn compatibility_key_for_model(&self, model: &str) -> ReplayCompatibilityKey {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: ANTHROPIC_MESSAGES_API_FAMILY.to_owned(),
             endpoint: self.endpoint_url.clone(),
             account_scope: self.account_affinity.clone(),
-            model_compat_class: self.compat_class.clone(),
+            model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),
         }
+    }
+}
+
+/// Model family of `model`: its name without a release date or `-latest`.
+///
+/// Signed blocks are only replayed to the family that produced them.
+pub fn model_family(model: &str) -> String {
+    let name = model.trim().to_ascii_lowercase();
+    let is_date =
+        |suffix: &str| suffix.len() == 8 && suffix.bytes().all(|byte| byte.is_ascii_digit());
+    match name.rsplit_once('-') {
+        Some((family, suffix)) if suffix == "latest" || is_date(suffix) => family.to_owned(),
+        _ => name,
     }
 }

@@ -22,8 +22,8 @@ use oms_contracts::{
     ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolResultBlock,
 };
 use oms_provider_support::{
-    collect_contributions, extract_host_call_order, plain_text, projection_digest,
-    scrub_error_label,
+    extract_host_call_order, full_history_call_ids, plain_text, projection_digest,
+    resolve_request_contributions, scrub_error_label, turn_local_position,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -41,11 +41,16 @@ use crate::{
     replay::{ReplayPayloadStore, VerbatimJson},
 };
 
+mod prefix;
 mod replay_resolution;
+mod reply;
 mod tool_results;
 
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
+use prefix::PrefixDigest;
 use replay_resolution::resolve_replay_attachments;
+use reply::restore_reply_order;
+pub(crate) use reply::{REDACTED_THINKING_REASON, content_layout, text_block, tool_use_block};
 use tool_results::encode_ordered_tool_results;
 pub use tool_results::encode_tool_outcome;
 
@@ -93,6 +98,9 @@ pub struct EncodedMessagesRequest {
     pub required_betas: Vec<String>,
     /// Projection digest covering all messages in `plan.messages`.
     pub next_projection_digest: ContentDigest,
+    /// Digest of `system`, `tools` and all messages of the request without cache breakpoints.
+    /// The signed blocks of the reply are bound to this content.
+    pub prefix_digest: ContentDigest,
     /// Ordered canonical entry IDs covered by `plan.messages`.
     pub covered_entries: Vec<u64>,
     /// Compatibility key scoping this projection and replay attachments.
@@ -123,7 +131,7 @@ pub fn compute_projection_digest(
     projection_digest::compute_projection_digest(
         plan,
         covered_entries,
-        &config.compatibility_key(),
+        &config.compatibility_key_for_model(effective_model(config, plan)),
         [
             ("model", json!(effective_model(config, plan))),
             ("system_override", json!(config.system_override)),
@@ -158,7 +166,7 @@ pub fn encode_messages_request_with_options(
 ) -> Result<EncodedMessagesRequest, AnthropicError> {
     config.validate()?;
 
-    let compat_key = config.compatibility_key();
+    let compat_key = config.compatibility_key_for_model(effective_model(config, plan));
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
@@ -166,19 +174,10 @@ pub fn encode_messages_request_with_options(
     //    and safely strip/ignore any foreign or compatibility_key-mismatched attachments.
     let resolved_replay = resolve_replay_attachments(plan, &compat_key, options.replay_store)?;
 
-    // 2. Build global LogicalCallId -> ProviderCallId lookup across canonical transcript.
-    let mut call_id_by_logical: HashMap<LogicalCallId, ProviderCallId> = HashMap::new();
-    for msg in &plan.messages {
-        for block in &msg.content {
-            if let ContentBlock::ToolCall(spec) = block {
-                if spec.execution_owner == ExecutionOwner::Host {
-                    if let Some(ref native_id) = spec.provider_call_id {
-                        call_id_by_logical.insert(spec.logical_call_id, native_id.clone());
-                    }
-                }
-            }
-        }
-    }
+    // 2. Look up the call IDs. The request replays the full history, so calls of providers
+    //    without native IDs get a derived one, which is not stored (recovery rule for B4 after
+    //    a provider switch).
+    let call_id_by_logical = full_history_call_ids(&plan.messages)?;
 
     // 3. Deduplicate frozen InjectionReceipts not already embedded inside canonical messages.
     let mut embedded_injection_ids: HashSet<&str> = HashSet::new();
@@ -187,12 +186,12 @@ pub fn encode_messages_request_with_options(
             embedded_injection_ids.insert(receipt.injection_id.as_str());
         }
     }
-    let (system_contributions, developer_contributions) = collect_contributions(
+    let contributions = resolve_request_contributions(
         plan,
         &embedded_injection_ids,
         options.contribution_resolver,
-        false,
-    );
+        None,
+    )?;
 
     // 4. Assemble top-level `system` blocks from config override, leading System messages,
     //    and SystemInstructions frozen contributions.
@@ -219,7 +218,7 @@ pub fn encode_messages_request_with_options(
         msg_start_idx += 1;
     }
 
-    for contrib in system_contributions {
+    for contrib in contributions.system {
         if !contrib.trim().is_empty() {
             system_blocks.push(json!({ "type": "text", "text": contrib }));
         }
@@ -231,20 +230,9 @@ pub fn encode_messages_request_with_options(
     // 6. Encode messages with verbatim signed thinking/redacted/compaction preservation
     //    and canonical tool_result ordering.
     let mut wire_messages: Vec<EncodedWireMessage> = Vec::new();
+    let mut prefix = PrefixDigest::new(&system_blocks, &tools)?;
 
-    for contrib in developer_contributions {
-        if !contrib.trim().is_empty() {
-            push_or_merge_user_message(
-                &mut wire_messages,
-                vec![EncodedWireBlock::CacheableJson(
-                    json!({ "type": "text", "text": contrib }),
-                )],
-                Vec::new(),
-                false,
-                false,
-            );
-        }
-    }
+    push_user_texts(&mut wire_messages, &contributions.prefix);
 
     for compaction in &resolved_replay.standalone_compactions {
         wire_messages.push(EncodedWireMessage {
@@ -260,7 +248,13 @@ pub fn encode_messages_request_with_options(
     let mut expected_call_order: Vec<(LogicalCallId, Option<ProviderCallId>)> = Vec::new();
     let mut idx = msg_start_idx;
 
+    // Recall for the current run follows the older history, so that the history stays the same.
+    let turn_local_idx = turn_local_position(&plan.messages);
+
     while let Some(msg) = plan.messages.get(idx) {
+        if idx == turn_local_idx {
+            push_user_texts(&mut wire_messages, &contributions.turn_local);
+        }
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 // If a compatible NativeCompaction attachment is anchored to this message
@@ -365,37 +359,24 @@ pub fn encode_messages_request_with_options(
             MessageRole::Assistant => {
                 expected_call_order = extract_host_call_order(msg);
 
-                let mut opening_verbatim: Vec<EncodedWireBlock> = Vec::new();
-                let mut text_blocks: Vec<EncodedWireBlock> = Vec::new();
-                let mut tool_use_blocks: Vec<EncodedWireBlock> = Vec::new();
+                let checkpoint = prefix.checkpoint();
+                let prefix_digest = prefix.add_messages(&wire_messages)?;
+                let mut combined: Vec<EncodedWireBlock> = Vec::new();
+                let mut content: Vec<Value> = Vec::new();
 
                 // Emit any compatible NativeCompaction block opening this assistant turn.
                 if let Some(compactions) = resolved_replay.compactions_by_msg_idx.get(&idx) {
                     for comp in compactions {
-                        opening_verbatim.push(EncodedWireBlock::VerbatimNonCacheable(
+                        combined.push(EncodedWireBlock::VerbatimNonCacheable(
                             comp.raw_compaction_block_json.clone(),
                         ));
-                    }
-                }
-
-                // Emit any compatible SignedBlock verbatim `thinking` / `redacted_thinking` blocks!
-                // These are emitted byte-for-byte directly from the verified immutable store,
-                // including empty-text signed `thinking` blocks!
-                if let Some(signed_blocks) = resolved_replay.signed_blocks_by_msg_idx.get(&idx) {
-                    let mut sorted = signed_blocks.clone();
-                    sorted.sort_by_key(|block| block.block_index);
-                    for sb in sorted {
-                        opening_verbatim
-                            .push(EncodedWireBlock::VerbatimNonCacheable(sb.raw_block_json));
                     }
                 }
 
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } if !text.is_empty() => {
-                            text_blocks.push(EncodedWireBlock::CacheableJson(
-                                json!({ "type": "text", "text": text }),
-                            ));
+                            content.push(text_block(text));
                         }
                         ContentBlock::Text { .. }
                         | ContentBlock::Reasoning { .. }
@@ -408,13 +389,8 @@ pub fn encode_messages_request_with_options(
                         }
                         ContentBlock::ToolCall(spec) => {
                             if spec.execution_owner == ExecutionOwner::Host {
-                                let native_id = require_native_tool_use_id(spec)?;
-                                tool_use_blocks.push(EncodedWireBlock::CacheableJson(json!({
-                                    "type": "tool_use",
-                                    "id": native_id,
-                                    "name": spec.tool_name,
-                                    "input": spec.arguments_json,
-                                })));
+                                let native_id = require_tool_use_id(spec, &call_id_by_logical)?;
+                                content.push(tool_use_block(native_id, spec));
                             }
                         }
                         ContentBlock::ArtifactRef {
@@ -423,30 +399,28 @@ pub fn encode_messages_request_with_options(
                             label,
                         } => {
                             let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                            text_blocks.push(EncodedWireBlock::CacheableJson(json!({
-                                "type": "text",
-                                "text": format!("[artifact: {display} ({media_type})]"),
-                            })));
+                            content
+                                .push(text_block(&format!("[artifact: {display} ({media_type})]")));
                         }
+                        // The raw block is replayed from its attachment or not at all.
+                        ContentBlock::Redacted { reason, .. }
+                            if reason == REDACTED_THINKING_REASON => {}
                         ContentBlock::Redacted { reason, .. } => {
-                            text_blocks.push(EncodedWireBlock::CacheableJson(json!({
-                                "type": "text",
-                                "text": format!("[redacted: {reason}]"),
-                            })));
+                            content.push(text_block(&format!("[redacted: {reason}]")));
                         }
                     }
                 }
 
-                // Anthropic ordering rule: signed compaction / thinking / redacted_thinking
-                // first, followed by text blocks, followed by tool_use blocks.
-                let mut combined: Vec<EncodedWireBlock> = Vec::with_capacity(
-                    opening_verbatim.len() + text_blocks.len() + tool_use_blocks.len(),
-                );
-                combined.extend(opening_verbatim);
-                combined.extend(text_blocks);
-                combined.extend(tool_use_blocks);
+                combined.extend(restore_reply_order(
+                    content,
+                    resolved_replay.signed_replies_by_msg_idx.get(&idx),
+                    prefix_digest,
+                )?);
 
-                if !combined.is_empty() {
+                if combined.is_empty() {
+                    // The next user content is merged into the last message.
+                    prefix.restore(checkpoint);
+                } else {
                     let has_tool_use = !expected_call_order.is_empty();
                     wire_messages.push(EncodedWireMessage {
                         role: "assistant",
@@ -497,6 +471,12 @@ pub fn encode_messages_request_with_options(
         }
     }
 
+    if turn_local_idx >= plan.messages.len() {
+        push_user_texts(&mut wire_messages, &contributions.turn_local);
+    }
+
+    let prefix_digest = prefix.add_messages(&wire_messages)?.clone();
+
     // 7. Compute 4-breakpoint, 20-block lookback cache plan and apply if caching is enabled.
     let ack_entries = plan
         .continuation
@@ -530,9 +510,16 @@ pub fn encode_messages_request_with_options(
         if let Some(budget) = thinking.budget_tokens {
             Some(json!({ "type": "enabled", "budget_tokens": budget }))
         } else {
-            Some(json!({ "type": "adaptive" }))
+            // Newer models leave the thinking text out by default.
+            Some(json!({ "type": "adaptive", "display": "summarized" }))
         }
     });
+    let output_config = config
+        .thinking
+        .as_ref()
+        .filter(|thinking| thinking.enabled)
+        .and_then(|thinking| thinking.effort)
+        .map(|effort| json!({ "effort": effort.as_wire_str() }));
 
     let wire_request = WireAnthropicRequest {
         model: effective_model(config, plan),
@@ -545,6 +532,7 @@ pub fn encode_messages_request_with_options(
         },
         tools: if tools.is_empty() { None } else { Some(&tools) },
         thinking: thinking_wire.as_ref(),
+        output_config: output_config.as_ref(),
         messages: wire_messages
             .iter()
             .map(|message| WireAnthropicMessage {
@@ -574,6 +562,7 @@ pub fn encode_messages_request_with_options(
         cache_plan,
         required_betas,
         next_projection_digest,
+        prefix_digest,
         covered_entries,
         compatibility_key: compat_key,
         stripped_foreign_attachments: resolved_replay.stripped_foreign_attachments,
@@ -591,6 +580,8 @@ struct WireAnthropicRequest<'a> {
     tools: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<&'a Value>,
     messages: Vec<WireAnthropicMessage<'a>>,
 }
 
@@ -643,6 +634,18 @@ fn compute_required_betas(
     betas
 }
 
+fn push_user_texts(wire_messages: &mut Vec<EncodedWireMessage>, texts: &[String]) {
+    for text in texts {
+        push_or_merge_user_message(
+            wire_messages,
+            vec![EncodedWireBlock::CacheableJson(text_block(text))],
+            Vec::new(),
+            false,
+            false,
+        );
+    }
+}
+
 fn push_or_merge_user_message(
     wire_messages: &mut Vec<EncodedWireMessage>,
     blocks: Vec<EncodedWireBlock>,
@@ -674,9 +677,13 @@ fn push_or_merge_user_message(
     });
 }
 
-fn require_native_tool_use_id(spec: &ToolCallSpec) -> Result<&str, AnthropicError> {
-    spec.provider_call_id
-        .as_ref()
+fn require_tool_use_id<'a>(
+    spec: &'a ToolCallSpec,
+    call_id_by_logical: &'a HashMap<LogicalCallId, ProviderCallId>,
+) -> Result<&'a str, AnthropicError> {
+    call_id_by_logical
+        .get(&spec.logical_call_id)
+        .or(spec.provider_call_id.as_ref())
         .map(|id| id.as_str().trim())
         .filter(|native| !native.is_empty())
         .ok_or_else(|| AnthropicError::MalformedNativeCorrelation {

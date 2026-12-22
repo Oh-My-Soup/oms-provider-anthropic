@@ -12,8 +12,7 @@ use oms_contracts::{
 };
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use oms_provider_support::{
-    NativeCall, NativeCallIdFault, SseBodyError, check_native_call_ids, read_sse_body,
-    scrub_error_label,
+    NativeCall, NativeCallIdFault, check_native_call_ids, scrub_error_label,
 };
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -21,13 +20,19 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{LogicalCallIdAllocator, PROVIDER_MODULE_ID},
+    encode::{REDACTED_THINKING_REASON, content_layout, text_block, tool_use_block},
     error::{AnthropicError, ERROR_FORMAT, MalformedCorrelationKind},
     replay::{
         AnthropicCallCorrelation, AnthropicCorrelationPayload, AnthropicNativeCompactionPayload,
-        AnthropicSignedBlockKind, AnthropicSignedBlocksPayload, ReplayPayloadStore, VerbatimJson,
-        VerbatimSignedBlock, store_verified_payload,
+        AnthropicReplyBlock, AnthropicSignedBlockKind, AnthropicSignedBlocksPayload,
+        ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock, store_verified_payload,
     },
 };
+
+mod stream;
+
+pub(crate) use stream::MessagesStreamParser;
+pub use stream::parse_messages_stream;
 
 /// Contextual metadata needed to mint durable [`ReplayAttachment`]s during response parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +82,8 @@ struct PendingToolUse {
     tool_name: String,
     input_buf: String,
     initial_input: Option<Value>,
+    /// All arguments have arrived.
+    is_complete: bool,
 }
 
 #[derive(Debug, Default)]
@@ -208,46 +215,6 @@ struct MessagesBodyEnvelope {
     error: Option<Value>,
 }
 
-/// Parse an Anthropic Messages SSE (`text/event-stream`) byte payload, emitting canonical
-/// [`ProviderEvent`]s onto `event_tx`, storing verbatim signed/compaction replay payloads
-/// into `replay_store`, isolating refusal diagnostics, and enforcing RFC-0001 B4 before
-/// emitting any `ToolCallProposed` or `Completed`.
-pub async fn parse_messages_stream(
-    sse_bytes: &[u8],
-    ctx: &ParseContext,
-    id_alloc: &LogicalCallIdAllocator,
-    replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
-) -> Result<ProviderTurnResult, AnthropicError> {
-    let sse_error =
-        |error: SseBodyError| AnthropicError::MalformedResponse(error.describe("Anthropic"));
-    let mut acc = StreamAccumulator::default();
-
-    for frame in read_sse_body(sse_bytes).map_err(sse_error)? {
-        let frame = frame.map_err(sse_error)?;
-        let done = process_sse_frame(
-            frame.event.as_deref(),
-            &frame.data,
-            &mut acc,
-            ctx,
-            id_alloc,
-            event_tx,
-        )
-        .await?;
-        if done {
-            break;
-        }
-    }
-
-    if !acc.seen_any_event {
-        return Err(AnthropicError::MalformedResponse(
-            "Anthropic SSE stream contained zero response events".to_owned(),
-        ));
-    }
-
-    finalize_turn(acc, ctx, replay_store, event_tx).await
-}
-
 async fn process_sse_frame(
     sse_event_name: Option<&str>,
     data: &str,
@@ -317,7 +284,7 @@ async fn process_sse_frame(
                     "content_block_start missing content_block".to_owned(),
                 ));
             };
-            ingest_content_block(acc, index, raw_block_box, id_alloc, event_tx, true).await?;
+            ingest_content_block(acc, index, raw_block_box, id_alloc, event_tx, false).await?;
         }
 
         "content_block_delta" => {
@@ -454,7 +421,16 @@ async fn process_sse_frame(
         }
 
         "content_block_stop" => {
-            // Block completion marker; finalized during turn completion after B4 validation.
+            // Other blocks need no marker; all are finalized after B4 validation.
+            let index = payload
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok());
+            if let Some(BlockState::ToolUse(tu)) =
+                index.and_then(|index| acc.blocks.get_mut(&index))
+            {
+                tu.is_complete = true;
+            }
         }
 
         "message_delta" => {
@@ -545,7 +521,7 @@ async fn ingest_content_block(
     raw_block_box: Box<RawValue>,
     id_alloc: &LogicalCallIdAllocator,
     event_tx: &mpsc::Sender<ProviderEvent>,
-    emit_initial_deltas: bool,
+    is_complete: bool,
 ) -> Result<(), AnthropicError> {
     let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|error| {
         AnthropicError::MalformedResponse(format!("invalid content_block JSON: {error}"))
@@ -559,7 +535,7 @@ async fn ingest_content_block(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            if emit_initial_deltas && !initial_text.is_empty() {
+            if !initial_text.is_empty() {
                 send_event(
                     event_tx,
                     ProviderEvent::TextDelta {
@@ -583,7 +559,7 @@ async fn ingest_content_block(
                 .and_then(Value::as_str)
                 .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
-            if emit_initial_deltas && !thinking.is_empty() {
+            if !thinking.is_empty() {
                 send_event(
                     event_tx,
                     ProviderEvent::ReasoningDelta {
@@ -683,6 +659,7 @@ async fn ingest_content_block(
                     tool_name,
                     input_buf: String::new(),
                     initial_input,
+                    is_complete,
                 }),
             );
         }
@@ -774,10 +751,12 @@ async fn finalize_turn(
     // Never fabricate synthetic native call IDs!
     // ------------------------------------------------------------------------
     validate_tool_use_batch(&acc.blocks)?;
+    reject_incomplete_call(&acc)?;
 
     let mut assistant_content: Vec<ContentBlock> = Vec::new();
     let mut tool_calls: Vec<ToolCallSpec> = Vec::new();
     let mut signed_blocks: Vec<VerbatimSignedBlock> = Vec::new();
+    let mut layout: Vec<AnthropicReplyBlock> = Vec::new();
     let mut compaction_blocks: Vec<(bool, bool, VerbatimJson)> = Vec::new();
     let mut has_host_tool_calls = false;
 
@@ -785,6 +764,7 @@ async fn finalize_turn(
         match state {
             BlockState::Text { text } => {
                 if !text.is_empty() {
+                    layout.push(content_layout(&text_block(&text))?);
                     assistant_content.push(ContentBlock::Text { text });
                 }
             }
@@ -811,11 +791,13 @@ async fn finalize_turn(
                         kind: AnthropicSignedBlockKind::Thinking,
                         raw_block_json,
                     });
+                    layout.push(AnthropicReplyBlock::Signed);
                     assistant_content.push(ContentBlock::Reasoning {
                         text: thinking,
                         signature: sig,
                     });
                 } else if !thinking.is_empty() {
+                    layout.push(AnthropicReplyBlock::Omitted);
                     assistant_content.push(ContentBlock::Reasoning {
                         text: thinking,
                         signature: None,
@@ -830,8 +812,9 @@ async fn finalize_turn(
                     kind: AnthropicSignedBlockKind::RedactedThinking,
                     raw_block_json: raw_block,
                 });
+                layout.push(AnthropicReplyBlock::Signed);
                 assistant_content.push(ContentBlock::Redacted {
-                    reason: "anthropic_redacted_thinking".to_owned(),
+                    reason: REDACTED_THINKING_REASON.to_owned(),
                     digest: Some(digest),
                 });
             }
@@ -841,6 +824,10 @@ async fn finalize_turn(
                 is_legacy_encrypted,
                 raw_block,
             } => {
+                // It is replayed before all other blocks.
+                if !layout.is_empty() {
+                    layout.push(AnthropicReplyBlock::Omitted);
+                }
                 compaction_blocks.push((is_signed, is_legacy_encrypted, raw_block));
             }
 
@@ -886,6 +873,7 @@ async fn finalize_turn(
                     tool_name: tu.tool_name,
                     arguments_json,
                 };
+                layout.push(content_layout(&tool_use_block(native_id_str, &spec))?);
                 has_host_tool_calls = true;
                 assistant_content.push(ContentBlock::ToolCall(spec.clone()));
                 tool_calls.push(spec);
@@ -910,11 +898,12 @@ async fn finalize_turn(
                     tool_name,
                     arguments_json: args,
                 };
+                layout.push(AnthropicReplyBlock::Omitted);
                 assistant_content.push(ContentBlock::ToolCall(spec.clone()));
                 tool_calls.push(spec);
             }
 
-            BlockState::Ignored => {}
+            BlockState::Ignored => layout.push(AnthropicReplyBlock::Omitted),
         }
     }
 
@@ -931,7 +920,7 @@ async fn finalize_turn(
     let replay_attachments = build_replay_attachments(
         ctx,
         acc.response_id.as_deref(),
-        signed_blocks,
+        (signed_blocks, layout),
         compaction_blocks,
         &tool_calls,
         replay_store,
@@ -987,6 +976,29 @@ fn resolve_tool_use_input(tu: &PendingToolUse) -> Result<Value, AnthropicError> 
     } else {
         Ok(json!({}))
     }
+}
+
+/// Refuse a reply with a call whose arguments are cut off, so that the call never runs.
+fn reject_incomplete_call(acc: &StreamAccumulator) -> Result<(), AnthropicError> {
+    let is_cut_off = matches!(
+        acc.stop_reason.as_deref(),
+        Some("max_tokens" | "model_context_window_exceeded")
+    );
+    let last_block = acc.blocks.keys().next_back();
+    for (index, block) in &acc.blocks {
+        let BlockState::ToolUse(tu) = block else {
+            continue;
+        };
+        if !tu.is_complete || (is_cut_off && Some(index) == last_block) {
+            return Err(AnthropicError::MalformedResponse(format!(
+                "the reply ended inside the arguments of tool call `{}` (stop_reason={:?}), so \
+                 no call was run",
+                scrub_error_label(&tu.tool_name),
+                acc.stop_reason
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Strictly enforce RFC-0001 B4 on all host-owned `tool_use` blocks in the batch.
@@ -1045,7 +1057,7 @@ fn validate_tool_use_batch(blocks: &BTreeMap<usize, BlockState>) -> Result<(), A
 fn build_replay_attachments(
     ctx: &ParseContext,
     response_id: Option<&str>,
-    signed_blocks: Vec<VerbatimSignedBlock>,
+    (signed_blocks, layout): (Vec<VerbatimSignedBlock>, Vec<AnthropicReplyBlock>),
     compaction_blocks: Vec<(bool, bool, VerbatimJson)>,
     tool_calls: &[ToolCallSpec],
     replay_store: Option<&dyn ReplayPayloadStore>,
@@ -1062,6 +1074,7 @@ fn build_replay_attachments(
             turn_id: ctx.turn_id,
             covered_entries: ctx.covered_entries.clone(),
             blocks: signed_blocks,
+            layout,
         };
         let bytes = serde_json::to_vec(&payload)
             .map_err(|error| AnthropicError::Json(error.to_string()))?;

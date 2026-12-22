@@ -3,7 +3,7 @@
 use oms_contracts::{ProjectionConstraints, ProviderRequestPlan, ReplayMode};
 use oms_provider_support::{ProjectionOutline, estimate_plan_tokens};
 
-use crate::{cache::CacheBreakpointPlan, config::AnthropicMessagesConfig};
+use crate::{cache::CacheBreakpointPlan, config::AnthropicMessagesConfig, encode::effective_model};
 
 /// Compute provider-specific [`ProjectionConstraints`] for `oms-kernel` / `PromptPlanner`,
 /// reporting exact flat provider-visible `cacheable_block_positions`, `warm_prefix_boundaries`,
@@ -13,7 +13,7 @@ pub fn compute_projection_constraints(
     plan: &ProviderRequestPlan,
     cache_plan: &CacheBreakpointPlan,
 ) -> ProjectionConstraints {
-    let compat_key = config.compatibility_key();
+    let compat_key = config.compatibility_key_for_model(effective_model(config, plan));
     let mut outline = ProjectionOutline::new(&plan.messages);
     outline.protect_attachments(plan.replay_attachments.iter().filter(|att| {
         att.compatibility_key == compat_key

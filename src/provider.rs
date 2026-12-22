@@ -6,9 +6,10 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent, ProviderRequestPlan,
-    ProviderTurnResult,
+    CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
+    ProviderRequestPlan, ProviderTurnResult,
 };
+use oms_provider_support::ResponseBody;
 use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
@@ -22,7 +23,7 @@ use crate::{
         encode_messages_request_with_options,
     },
     error::{AnthropicError, ERROR_FORMAT},
-    parse::{ParseContext, is_sse_response, parse_messages_body, parse_messages_stream},
+    parse::{MessagesStreamParser, ParseContext, parse_messages_body},
     projection_constraints::compute_projection_constraints,
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
@@ -148,6 +149,10 @@ impl AnthropicMessagesProvider {
                 .auth_mode
                 .credential_prefix()
                 .map(ToOwned::to_owned),
+            credential_scope: Some(CredentialScope {
+                provider_instance: PROVIDER_MODULE_ID.to_owned(),
+                account: self.config.account_affinity.clone(),
+            }),
             redirect_policy: self.config.redirect_policy.clone(),
             timeout_ms: self.config.timeout_ms,
             lease_epoch: epochs.lease_epoch,
@@ -189,16 +194,19 @@ impl AnthropicMessagesProvider {
         let encoded = encode_messages_request_with_options(&self.config, &plan, &encode_opts)?;
         let http_req = self.build_http_request(&encoded)?;
 
-        let http_resp = self
+        let response = self
             .http_broker
-            .execute_http(http_req)
+            .execute_http_stream(http_req)
             .await
             .map_err(AnthropicError::Broker)?;
+        let mut body = ResponseBody::new(response);
+        let status = body.status();
 
-        if !(200..300).contains(&http_resp.status) {
-            let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&http_resp.body);
+        if !(200..300).contains(&status) {
+            let (provider_code, body_excerpt) =
+                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
             return Err(AnthropicError::HttpStatus {
-                status: http_resp.status,
+                status,
                 provider_code,
                 body_excerpt,
             });
@@ -207,30 +215,36 @@ impl AnthropicMessagesProvider {
         let parse_ctx = ParseContext {
             turn_id: plan.turn_id,
             covered_entries: encoded.covered_entries,
-            base_projection_digest: encoded.next_projection_digest,
+            base_projection_digest: encoded.prefix_digest,
             compatibility_key: encoded.compatibility_key,
             now_unix_ms: self.clock.now_unix_ms(),
         };
 
-        if is_sse_response(&http_resp.headers, &http_resp.body) {
-            parse_messages_stream(
-                &http_resp.body,
+        let replay_store = Some(self.replay_store.as_ref());
+        if !body.is_sse().await.map_err(AnthropicError::Broker)? {
+            let json = body.read_to_end().await.map_err(AnthropicError::Broker)?;
+            return parse_messages_body(
+                &json,
                 &parse_ctx,
                 &self.logical_call_ids,
-                Some(self.replay_store.as_ref()),
+                replay_store,
                 &event_tx,
             )
-            .await
-        } else {
-            parse_messages_body(
-                &http_resp.body,
-                &parse_ctx,
-                &self.logical_call_ids,
-                Some(self.replay_store.as_ref()),
-                &event_tx,
-            )
-            .await
+            .await;
         }
+
+        let mut parser = MessagesStreamParser::default();
+        while let Some(chunk) = body.next_chunk().await.map_err(AnthropicError::Broker)? {
+            if parser
+                .push_chunk(&chunk, &parse_ctx, &self.logical_call_ids, &event_tx)
+                .await?
+            {
+                break;
+            }
+        }
+        parser
+            .finish(&parse_ctx, &self.logical_call_ids, replay_store, &event_tx)
+            .await
     }
 }
 

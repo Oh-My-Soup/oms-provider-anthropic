@@ -5,6 +5,7 @@ use std::fmt;
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
+    UnresolvedContribution, WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -77,6 +78,10 @@ pub enum AnthropicError {
     #[error("replay payload integrity error: {0}")]
     ReplayIntegrityError(String),
 
+    /// A prompt contribution that the request must contain has no stored text.
+    #[error(transparent)]
+    UnresolvedContribution(#[from] UnresolvedContribution),
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
@@ -104,6 +109,17 @@ impl AnthropicError {
 impl From<LogicalCallIdsExhausted> for AnthropicError {
     fn from(error: LogicalCallIdsExhausted) -> Self {
         Self::IdOverflow(error.to_string())
+    }
+}
+
+impl From<WireCallIdConflict> for AnthropicError {
+    fn from(error: WireCallIdConflict) -> Self {
+        Self::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateToolUseId,
+            logical_call_ids: vec![error.logical_call_id],
+            native_call_id: Some(error.call_id.as_str().to_owned()),
+            detail: error.to_string(),
+        }
     }
 }
 

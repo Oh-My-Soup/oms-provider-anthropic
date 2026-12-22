@@ -10,14 +10,15 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalSeverity, AttemptId, AuthorizationDomain, BlobRef, BranchId, CanonicalMessage,
-    CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot,
-    EffectLifecycleState, ExecutionOwner, HttpBrokerRequest, HttpBrokerResponse, LeaseEpoch,
-    LogicalCallId, MessageRole, ModuleId, ModuleManifest, MountMode, NetworkProtocol, PolicyEpoch,
-    ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
-    ProviderRequestPlan, RedirectPolicy, ReplayAttachment, ReplayCompatibilityKey, ReplayMode,
-    RunId, SchedulingClass, SecretHandleId, SessionId, SpeculationClass, ToolCallSpec,
-    ToolDescriptor, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ApprovalSeverity, ArtifactDigest, AttemptId, AuthorizationDomain, BlobRef, BranchId,
+    CanonicalMessage, CapabilityEpoch, CapabilitySpec, ContentBlock, ContentDigest, ContractSlot,
+    DeliveryState, EffectLifecycleState, ExecutionContextScope, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, InjectionReceipt, LeaseEpoch, LogicalCallId, MessageRole, ModuleId,
+    ModuleManifest, MountMode, NetworkProtocol, PolicyEpoch, PromptRegion, ProviderAccountAffinity,
+    ProviderCallId, ProviderEvent, ProviderFinishReason, ProviderRequestPlan, ProviderTurnResult,
+    RedirectPolicy, ReplayAttachment, ReplayCompatibilityKey, ReplayMode, RunId, SchedulingClass,
+    SecretHandleId, SessionId, SpeculationClass, ToolCallSpec, ToolDescriptor, ToolOutcome,
+    ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_provider_anthropic::{
     ANTHROPIC_MESSAGES_API_FAMILY, AnthropicAuthMode, AnthropicCacheTtl, AnthropicError,
@@ -25,12 +26,12 @@ use oms_provider_anthropic::{
     AtomicEpochProvider, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA,
     DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, DEFAULT_ANTHROPIC_VERSION, EXTENDED_CACHE_TTL_BETA,
     EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA,
-    InMemoryReplayPayloadStore, LogicalCallIdAllocator, MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES,
-    MAX_SSE_LINE_BYTES, MalformedCorrelationKind, PROVIDER_MODULE_ID, ParseContext,
-    ReplayPayloadStore, encode_messages_request_with_options, encode_tool_outcome,
-    parse_messages_stream,
+    InMemoryContributionResolver, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
+    MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, encode_messages_request_with_options,
+    encode_tool_outcome, parse_messages_stream,
 };
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -1583,7 +1584,7 @@ async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
         .expect_err("oversize Anthropic SSE line must be rejected");
     assert!(matches!(
         err_line,
-        AnthropicError::MalformedResponse(ref message) if message.contains("line length")
+        AnthropicError::MalformedResponse(ref message) if message.contains("frame data length")
     ));
 
     let oversize_body = vec![b':'; MAX_SSE_BODY_BYTES + 1];
@@ -1620,4 +1621,843 @@ async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
             text: "Lazy OK".to_owned(),
         }]
     );
+}
+
+// ============================================================================
+// Replies in a Tool Loop & Streamed Responses
+// ============================================================================
+
+type Chunk = Result<Vec<u8>, SdkError>;
+
+/// Broker that returns one response as a stream. A buffered request fails.
+struct StreamingBroker {
+    response: Mutex<Option<HttpBrokerStreamResponse>>,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for StreamingBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal("the provider must stream".to_owned()))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        _req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        Ok(self.response.lock().unwrap().take().unwrap())
+    }
+}
+
+/// Provider whose next response has `chunks`. The response stays open while the sender lives.
+fn streaming_provider(
+    status: u16,
+    content_type: Option<&str>,
+    chunks: Vec<Chunk>,
+) -> (AnthropicMessagesProvider, mpsc::Sender<Chunk>) {
+    let (sender, receiver) = mpsc::channel(chunks.len() + 1);
+    for chunk in chunks {
+        sender.try_send(chunk).unwrap();
+    }
+    let response = HttpBrokerStreamResponse {
+        status,
+        headers: content_type
+            .map(|value| ("content-type".to_owned(), value.to_owned()))
+            .into_iter()
+            .collect(),
+        final_url: "https://provider.example".to_owned(),
+        redirect_count: 0,
+        chunks: receiver,
+    };
+    let broker = StreamingBroker {
+        response: Mutex::new(Some(response)),
+    };
+    let provider = AnthropicMessagesProvider::new(default_config(), Arc::new(broker))
+        .unwrap()
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    (provider, sender)
+}
+
+fn first_plan() -> ProviderRequestPlan {
+    base_plan(1, vec![first_message()], vec![sample_tool("read_file")])
+}
+
+fn first_message() -> CanonicalMessage {
+    msg(
+        1,
+        None,
+        1,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Read a.rs".to_owned(),
+        }],
+    )
+}
+
+async fn run_chunks(
+    status: u16,
+    content_type: Option<&str>,
+    chunks: Vec<Chunk>,
+) -> (
+    Result<ProviderTurnResult, AnthropicError>,
+    Vec<ProviderEvent>,
+) {
+    let (provider, sender) = streaming_provider(status, content_type, chunks);
+    drop(sender);
+    let (tx, rx) = mpsc::channel(32);
+    let result = provider.stream_turn_typed(first_plan(), tx).await;
+    let mut events = drain_events(rx).await;
+    for event in &mut events {
+        // The time differs between runs.
+        if let ProviderEvent::RequestAcknowledged {
+            acknowledged_at_unix_ms,
+            ..
+        } = event
+        {
+            *acknowledged_at_unix_ms = 0;
+        }
+    }
+    (result, events)
+}
+
+fn split_chunks(body: &str, split: usize) -> Vec<Chunk> {
+    let (head, tail) = body.as_bytes().split_at(split);
+    vec![Ok(head.to_vec()), Ok(tail.to_vec())]
+}
+
+fn sse_body(frames: &[Value]) -> String {
+    let frames: Vec<String> = frames
+        .iter()
+        .map(|frame| format!("data: {frame}\n\n"))
+        .collect();
+    frames.concat()
+}
+
+/// Reply with signed thinking and one `read_file` call.
+fn signed_tool_reply(step: u64) -> String {
+    sse_body(&[
+        json!({ "type": "message_start", "message": { "id": format!("msg_{step}") } }),
+        json!({ "type": "content_block_start", "index": 0, "content_block": {
+            "type": "thinking", "thinking": ""
+        }}),
+        json!({ "type": "content_block_delta", "index": 0, "delta": {
+            "type": "thinking_delta", "thinking": format!("Step {step} 東🦀")
+        }}),
+        json!({ "type": "content_block_delta", "index": 0, "delta": {
+            "type": "signature_delta", "signature": format!("sig_{step}")
+        }}),
+        json!({ "type": "content_block_start", "index": 1, "content_block": {
+            "type": "tool_use", "id": format!("toolu_{step}"), "name": "read_file", "input": {}
+        }}),
+        json!({ "type": "content_block_delta", "index": 1, "delta": {
+            "type": "input_json_delta", "partial_json": "{\"path\":\"a.rs\"}"
+        }}),
+        json!({ "type": "content_block_stop", "index": 1 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": {
+            "input_tokens": 3, "output_tokens": 2
+        }}),
+        json!({ "type": "message_stop" }),
+    ])
+}
+
+fn reply_signatures(step: u64) -> Vec<String> {
+    vec![format!("sig_{step}")]
+}
+
+/// Signatures of the thinking blocks in each assistant message of a request.
+fn signatures_by_reply(body: &Value) -> Vec<Vec<String>> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .map(|message| {
+            message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|block| block["signature"].as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .collect()
+}
+
+/// Messages of a tool loop with `steps` provider steps, and the attachments of the replies.
+async fn run_tool_loop(
+    steps: u64,
+) -> (
+    Vec<HttpBrokerRequest>,
+    Vec<CanonicalMessage>,
+    Vec<ReplayAttachment>,
+    Arc<InMemoryReplayPayloadStore>,
+) {
+    let store = Arc::new(InMemoryReplayPayloadStore::new());
+    let broker = Arc::new(MockHttpBroker::new(
+        (1..=steps)
+            .map(|step| Ok(sse_ok(&signed_tool_reply(step))))
+            .collect(),
+    ));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker.clone())
+        .unwrap()
+        .with_replay_store(store.clone());
+
+    let mut messages = vec![first_message()];
+    let mut attachments = Vec::new();
+    for step in 1..=steps {
+        // The runtime gives each provider step its own turn ID.
+        let mut plan = base_plan(step, messages.clone(), vec![sample_tool("read_file")]);
+        plan.replay_attachments.clone_from(&attachments);
+        let (tx, _rx) = mpsc::channel(32);
+        let reply = provider.stream_turn(plan, tx).await.unwrap();
+        attachments.extend(reply.replay_attachments);
+
+        let call = reply.tool_calls[0].clone();
+        messages.push(msg(
+            2 * step,
+            Some(2 * step - 1),
+            step,
+            MessageRole::Assistant,
+            reply.assistant_content,
+        ));
+        messages.push(msg(
+            2 * step + 1,
+            Some(2 * step),
+            step,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call.logical_call_id,
+                provider_call_id: call.provider_call_id,
+                provider_item_id: None,
+                tool_name: call.tool_name,
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("fn main() {}"),
+                },
+            })],
+        ));
+    }
+    (broker.captured(), messages, attachments, store)
+}
+
+#[tokio::test]
+async fn signed_blocks_stay_with_their_reply_in_a_tool_loop() {
+    let (requests, ..) = run_tool_loop(4).await;
+    assert_eq!(requests.len(), 4);
+    for (replies, request) in (0u64..).zip(&requests) {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        let expected: Vec<Vec<String>> = (1..=replies).map(reply_signatures).collect();
+        assert_eq!(
+            signatures_by_reply(&body),
+            expected,
+            "after {replies} replies"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_signed_block_never_moves_to_another_reply() {
+    let (_, messages, attachments, store) = run_tool_loop(1).await;
+    for (turn, parent, expected) in [
+        // The turn ID is enough.
+        (1, None, reply_signatures(1)),
+        // Without it, the reply is the child of the last covered entry.
+        (50, Some(1), reply_signatures(1)),
+        // A compaction dropped the reply, and a later one now follows the covered entry.
+        (50, Some(3), Vec::new()),
+    ] {
+        let mut reply = messages[1].clone();
+        reply.turn_id = TurnId::new(turn);
+        reply.parent_entry_id = parent;
+        let mut plan = base_plan(
+            60,
+            vec![first_message(), reply],
+            vec![sample_tool("read_file")],
+        );
+        plan.replay_attachments.clone_from(&attachments);
+        let encoded = encode_messages_request_with_options(
+            &default_config(),
+            &plan,
+            &EncodeOptions::new().with_replay_store(store.as_ref()),
+        )
+        .unwrap();
+        assert_eq!(
+            signatures_by_reply(&encoded.body),
+            [expected],
+            "turn {turn}, parent {parent:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_blocks_are_only_replayed_to_their_account_and_model_family() {
+    let (_, messages, attachments, store) = run_tool_loop(1).await;
+    let mut other_account = default_config();
+    other_account.account_affinity = ProviderAccountAffinity::new("another account").unwrap();
+    for (config, model, is_replayed) in [
+        (default_config(), "claude-sonnet-4-5", true),
+        (default_config(), "claude-sonnet-4-5-20250929", true),
+        (default_config(), "claude-opus-4-5", false),
+        (other_account, "claude-sonnet-4-5", false),
+    ] {
+        let mut plan = base_plan(2, messages.clone(), vec![sample_tool("read_file")]);
+        model.clone_into(&mut plan.model);
+        plan.replay_attachments.clone_from(&attachments);
+        let encoded = encode_messages_request_with_options(
+            &config,
+            &plan,
+            &EncodeOptions::new().with_replay_store(store.as_ref()),
+        )
+        .unwrap();
+        let expected = if is_replayed {
+            reply_signatures(1)
+        } else {
+            Vec::new()
+        };
+        assert_eq!(signatures_by_reply(&encoded.body), [expected], "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_does_not_depend_on_where_the_stream_is_split() {
+    let body = signed_tool_reply(1);
+    let sse = Some("text/event-stream");
+    let (whole, whole_events) = run_chunks(200, sse, vec![Ok(body.clone().into_bytes())]).await;
+    let whole = whole.unwrap();
+    assert_eq!(
+        whole.tool_calls[0].arguments_json,
+        json!({ "path": "a.rs" })
+    );
+    assert!(whole.assistant_content.contains(&ContentBlock::Reasoning {
+        text: "Step 1 東🦀".to_owned(),
+        signature: Some(reply_signatures(1)[0].clone()),
+    }));
+
+    for content_type in [sse, None] {
+        for split in 0..=body.len() {
+            let (result, events) = run_chunks(200, content_type, split_chunks(&body, split)).await;
+            assert_eq!(result.unwrap(), whole, "split at {split}, {content_type:?}");
+            assert_eq!(events, whole_events, "split at {split}, {content_type:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_and_error_bodies_are_read_to_the_end() {
+    let json_body = json!({
+        "id": "msg_1",
+        "type": "message",
+        "content": [{ "type": "text", "text": "Done 東🦀" }],
+        "stop_reason": "end_turn"
+    })
+    .to_string();
+    for content_type in [Some("application/json"), None] {
+        for split in 0..=json_body.len() {
+            let (result, _) = run_chunks(200, content_type, split_chunks(&json_body, split)).await;
+            assert_eq!(
+                result.unwrap().assistant_content,
+                [ContentBlock::Text {
+                    text: "Done 東🦀".to_owned()
+                }],
+                "split at {split}, {content_type:?}"
+            );
+        }
+    }
+
+    let error_body =
+        json!({ "error": { "type": "overloaded_error", "message": "Try again" } }).to_string();
+    for split in 0..=error_body.len() {
+        // The content type does not matter for an error.
+        let chunks = split_chunks(&error_body, split);
+        let (result, events) = run_chunks(503, Some("text/event-stream"), chunks).await;
+        assert_eq!(
+            result,
+            Err(AnthropicError::HttpStatus {
+                status: 503,
+                provider_code: Some("overloaded_error".to_owned()),
+                body_excerpt: "Try again".to_owned(),
+            }),
+            "split at {split}"
+        );
+        assert_eq!(events, []);
+    }
+}
+
+#[tokio::test]
+async fn events_arrive_before_the_response_ends() {
+    let body = signed_tool_reply(1);
+    let (head, tail) = body.split_at(body.find("signature").unwrap());
+    let open_turn = || {
+        let chunks = vec![Ok(head.as_bytes().to_vec())];
+        let (provider, sender) = streaming_provider(200, Some("text/event-stream"), chunks);
+        let (tx, rx) = mpsc::channel(32);
+        let turn = tokio::spawn(async move { provider.stream_turn(first_plan(), tx).await });
+        (turn, sender, rx)
+    };
+
+    // The first events are there while the rest of the response is still missing.
+    let (turn, sender, mut events) = open_turn();
+    assert!(matches!(
+        events.recv().await,
+        Some(ProviderEvent::RequestAcknowledged { .. })
+    ));
+    assert_eq!(
+        events.recv().await,
+        Some(ProviderEvent::ReasoningDelta {
+            delta: "Step 1 東🦀".to_owned()
+        })
+    );
+    sender.send(Ok(tail.as_bytes().to_vec())).await.unwrap();
+    // The message is complete, so the turn does not wait for the end of the response.
+    let result = turn.await.unwrap().unwrap();
+    assert_eq!(result.finish_reason, ProviderFinishReason::ToolCalls);
+
+    // A cancelled turn stops the transfer.
+    let (turn, sender, mut events) = open_turn();
+    assert!(events.recv().await.is_some());
+    turn.abort();
+    sender.closed().await;
+
+    // A turn whose events nobody reads stops too.
+    let (turn, sender, events) = open_turn();
+    drop(events);
+    sender.closed().await;
+    assert!(matches!(turn.await.unwrap(), Err(SdkError::Cancelled(_))));
+}
+
+#[tokio::test]
+async fn a_broken_or_oversized_stream_fails_after_its_first_events() {
+    let body = signed_tool_reply(1);
+    let (head, _) = body.split_at(body.find("signature").unwrap());
+    let reset = SdkError::Internal("connection reset".to_owned());
+    let chunks = vec![Ok(head.as_bytes().to_vec()), Err(reset.clone())];
+    let (result, events) = run_chunks(200, Some("text/event-stream"), chunks).await;
+    assert_eq!(result, Err(AnthropicError::Broker(reset)));
+    assert!(events.contains(&ProviderEvent::ReasoningDelta {
+        delta: "Step 1 東🦀".to_owned()
+    }));
+
+    let part = vec![b'z'; MAX_SSE_BODY_BYTES / 2];
+    let chunks = vec![Ok(b"data: ".to_vec()), Ok(part.clone()), Ok(part)];
+    let (result, _) = run_chunks(200, Some("text/event-stream"), chunks).await;
+    assert!(matches!(
+        result,
+        Err(AnthropicError::Broker(SdkError::Internal(_)))
+    ));
+
+    let part = vec![b'z'; MAX_SSE_LINE_BYTES / 2 + 1];
+    let chunks = vec![
+        Ok(b"data: ".to_vec()),
+        Ok(part.clone()),
+        Ok(part),
+        Ok(b"\n\n".to_vec()),
+    ];
+    let (result, _) = run_chunks(200, Some("text/event-stream"), chunks).await;
+    assert!(matches!(
+        result,
+        Err(AnthropicError::MalformedResponse(ref message)) if message.contains("frame data length")
+    ));
+}
+
+#[tokio::test]
+async fn calls_without_a_native_id_are_replayed_with_a_derived_one() {
+    let (_, mut messages, ..) = run_tool_loop(2).await;
+    // The first call came from a provider without call IDs.
+    for message in &mut messages[1..3] {
+        for block in &mut message.content {
+            match block {
+                ContentBlock::ToolCall(call) => call.provider_call_id = None,
+                ContentBlock::ToolResult(result) => result.provider_call_id = None,
+                _ => {}
+            }
+        }
+    }
+    let plan = base_plan(3, messages, Vec::new());
+    let encode = |plan: &ProviderRequestPlan| {
+        encode_messages_request_with_options(&default_config(), plan, &EncodeOptions::new())
+    };
+
+    let body = encode(&plan).unwrap().body;
+    let blocks: Vec<&Value> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .collect();
+    let ids = |field: &'static str| -> Vec<&str> {
+        blocks
+            .iter()
+            .filter_map(|block| block[field].as_str())
+            .collect()
+    };
+    assert_eq!(ids("id"), ["oms_call_1", "toolu_2"]);
+    assert_eq!(ids("tool_use_id"), ["oms_call_1", "toolu_2"]);
+
+    // A native ID that is equal to the derived one would make the pair ambiguous.
+    let mut conflicting = plan;
+    for block in &mut conflicting.messages[3].content {
+        if let ContentBlock::ToolCall(call) = block {
+            call.provider_call_id = Some(ProviderCallId::new("oms_call_1").unwrap());
+        }
+    }
+    assert!(matches!(
+        encode(&conflicting),
+        Err(AnthropicError::MalformedNativeCorrelation {
+            kind: MalformedCorrelationKind::DuplicateToolUseId,
+            ..
+        })
+    ));
+}
+
+/// Content blocks of each assistant message of a request, without cache breakpoints.
+fn replies(body: &Value) -> Vec<Vec<Value>> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .map(|message| {
+            let mut blocks = message["content"].as_array().unwrap().clone();
+            for block in &mut blocks {
+                block.as_object_mut().unwrap().remove("cache_control");
+            }
+            blocks
+        })
+        .collect()
+}
+
+fn json_reply(content: &[Value]) -> HttpBrokerResponse {
+    json_ok_raw(
+        &json!({ "id": "msg_1", "content": content, "stop_reason": "tool_use" }).to_string(),
+    )
+}
+
+fn thinking_block(signature: &str) -> Value {
+    json!({ "type": "thinking", "thinking": "", "signature": signature })
+}
+
+/// Reply to [`first_plan`] with `content`, and the request that replays it as `history`.
+async fn replay_reply(
+    content: &[Value],
+    change: impl FnOnce(&mut Vec<ContentBlock>),
+) -> Vec<Value> {
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(json_reply(content))]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let (tx, _rx) = mpsc::channel(32);
+    let mut reply = provider.stream_turn(first_plan(), tx).await.unwrap();
+    change(&mut reply.assistant_content);
+    let assistant = msg(
+        2,
+        Some(1),
+        1,
+        MessageRole::Assistant,
+        reply.assistant_content,
+    );
+    let mut plan = base_plan(
+        2,
+        vec![first_message(), assistant],
+        vec![sample_tool("read_file")],
+    );
+    plan.replay_attachments = reply.replay_attachments;
+    let encoded = encode_messages_request_with_options(
+        provider.config(),
+        &plan,
+        &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
+    )
+    .unwrap();
+    replies(&encoded.body).remove(0)
+}
+
+#[tokio::test]
+async fn a_reply_is_sent_back_in_its_original_order() {
+    let call = |id: &str| json!({ "type": "tool_use", "id": id, "name": "read_file", "input": {} });
+    let content = [
+        thinking_block("sig_a"),
+        call("toolu_1"),
+        json!({ "type": "redacted_thinking", "data": "opaque" }),
+        json!({ "type": "text", "text": "And now the second file." }),
+        thinking_block("sig_b"),
+        call("toolu_2"),
+    ];
+    assert_eq!(replay_reply(&content, |_| {}).await, content);
+}
+
+#[tokio::test]
+async fn thinking_after_a_changed_block_of_the_same_reply_is_left_out() {
+    let content = [
+        thinking_block("sig_a"),
+        json!({ "type": "text", "text": "The key is hunter2." }),
+        thinking_block("sig_b"),
+        json!({ "type": "text", "text": "Done." }),
+    ];
+    let replayed = replay_reply(&content, |blocks| {
+        for block in blocks {
+            if let ContentBlock::Text { text } = block {
+                *text = text.replace("hunter2", "[REDACTED]");
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        replayed,
+        [
+            thinking_block("sig_a"),
+            json!({ "type": "text", "text": "The key is [REDACTED]." }),
+            json!({ "type": "text", "text": "Done." }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn signed_blocks_are_left_out_from_the_first_change_before_them() {
+    let (_, messages, attachments, store) = run_tool_loop(3).await;
+    let tools = vec![sample_tool("read_file")];
+    let encode = |config: &AnthropicMessagesConfig,
+                  messages: &[CanonicalMessage],
+                  tools: &[ToolDescriptor],
+                  attachments: &[ReplayAttachment]| {
+        let mut plan = base_plan(9, messages.to_vec(), tools.to_vec());
+        plan.replay_attachments = attachments.to_vec();
+        let options = EncodeOptions::new().with_replay_store(store.as_ref());
+        let body = encode_messages_request_with_options(config, &plan, &options)
+            .unwrap()
+            .body;
+        signatures_by_reply(&body).concat()
+    };
+    let config = default_config();
+    let changed = |index: usize| {
+        let mut messages = messages.clone();
+        if let Some(ContentBlock::ToolResult(result)) = messages[index].content.first_mut() {
+            result.outcome = ToolOutcome::Completed {
+                output: ToolOutput::text("[shortened]"),
+            };
+        } else {
+            messages[index].content = vec![ContentBlock::Text {
+                text: "Read b.rs".to_owned(),
+            }];
+        }
+        messages
+    };
+
+    let all = ["sig_1", "sig_2", "sig_3"];
+    assert_eq!(encode(&config, &messages, &tools, &attachments), all);
+    // Entries 1, 3 and 5 are the prompt and the results of the first two steps.
+    for (index, expected) in [(0, &all[..0]), (2, &all[..1]), (4, &all[..2])] {
+        let changed = changed(index);
+        assert_eq!(encode(&config, &changed, &tools, &attachments), expected);
+    }
+    let more_tools = [tools.clone(), vec![sample_tool("list_dir")]].concat();
+    assert_eq!(
+        encode(&config, &messages, &more_tools, &attachments),
+        all[..0]
+    );
+    let other_system = default_config().with_system_override("Another system prompt.");
+    assert_eq!(
+        encode(&other_system, &messages, &tools, &attachments),
+        all[..0]
+    );
+    let mut old = attachments.clone();
+    for attachment in &mut old {
+        attachment.base_projection_digest = ContentDigest::sha256_of(b"digest of another scheme");
+    }
+    assert_eq!(encode(&config, &messages, &tools, &old), all[..0]);
+
+    // A reply to the changed history is valid with it, and keeps its thinking.
+    let broker = Arc::new(MockHttpBroker::new(vec![Ok(sse_ok(&signed_tool_reply(4)))]));
+    let provider = AnthropicMessagesProvider::new(default_config(), broker)
+        .unwrap()
+        .with_initial_logical_call_id(LogicalCallId::new(4))
+        .with_replay_store(store.clone());
+    let mut messages = changed(2);
+    let mut plan = base_plan(4, messages.clone(), tools.clone());
+    plan.replay_attachments.clone_from(&attachments);
+    let (tx, _rx) = mpsc::channel(32);
+    let reply = provider.stream_turn(plan, tx).await.unwrap();
+    messages.push(msg(
+        8,
+        Some(7),
+        4,
+        MessageRole::Assistant,
+        reply.assistant_content,
+    ));
+    let attachments = [attachments, reply.replay_attachments].concat();
+    assert_eq!(
+        encode(&config, &messages, &tools, &attachments),
+        ["sig_1", "sig_4"]
+    );
+}
+
+#[tokio::test]
+async fn turn_local_recall_goes_next_to_the_last_user_message() {
+    let (_, mut messages, attachments, store) = run_tool_loop(1).await;
+    messages.push(msg(
+        4,
+        Some(3),
+        2,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "And b.rs?".to_owned(),
+        }],
+    ));
+    let mut resolver = InMemoryContributionResolver::new();
+    let mut plan = base_plan(2, messages, vec![sample_tool("read_file")]);
+    plan.replay_attachments = attachments;
+    for (id, placement) in [
+        ("tail", PromptRegion::VolatileTail),
+        ("recall", PromptRegion::TurnLocalRecall),
+    ] {
+        let content_ref = BlobRef::new(format!("blob:{id}")).unwrap();
+        resolver.insert(content_ref.clone(), id);
+        plan.rendered_contributions.push(InjectionReceipt {
+            injection_id: id.to_owned(),
+            module_digest: ArtifactDigest::sha256_of(b"module"),
+            config_digest: ContentDigest::sha256_of(b"config"),
+            renderer_version: semver::Version::new(1, 0, 0),
+            placement,
+            ordering_key: "a".to_owned(),
+            rendered_content_ref: content_ref,
+            rendered_content_digest: ContentDigest::sha256_of(id.as_bytes()),
+            visibility_scope: ExecutionContextScope::UserGlobal,
+            delivery_state: DeliveryState::Submitted,
+            delivered_at_unix_ms: None,
+        });
+    }
+    let encoded = encode_messages_request_with_options(
+        &default_config(),
+        &plan,
+        &EncodeOptions::new()
+            .with_replay_store(store.as_ref())
+            .with_contribution_resolver(&resolver),
+    )
+    .unwrap();
+
+    // The older history is unchanged, so its signed block is still valid.
+    assert_eq!(signatures_by_reply(&encoded.body), [["sig_1"]]);
+    let messages = encoded.body["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["content"].as_array().unwrap().len(), 1);
+    let last: Vec<Option<&str>> = messages[2]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["text"].as_str())
+        .collect();
+    assert_eq!(
+        last,
+        [None, Some("recall"), Some("tail"), Some("And b.rs?")]
+    );
+}
+
+#[test]
+fn the_thinking_type_depends_on_the_model() {
+    let adaptive = |effort: &str| {
+        (
+            json!({ "type": "adaptive", "display": "summarized" }),
+            json!({ "effort": effort }),
+        )
+    };
+    let budget = |tokens: u32| {
+        (
+            json!({ "type": "enabled", "budget_tokens": tokens }),
+            Value::Null,
+        )
+    };
+    for (model, effort, (thinking, output_config)) in [
+        ("claude-opus-5-6", "high", adaptive("high")),
+        ("claude-haiku-5-5", "minimal", adaptive("low")),
+        ("claude-fable-5-2", "max", adaptive("max")),
+        ("claude-opus-4-7", "xhigh", adaptive("xhigh")),
+        ("claude-sonnet-4-6", "xhigh", adaptive("high")),
+        ("anthropic/claude-opus-4.6", "max", adaptive("max")),
+        ("claude-opus-4-5-20251101", "high", budget(8_192)),
+        ("claude-sonnet-4-20250514", "medium", budget(4_096)),
+        ("claude-haiku-4-5", "low", budget(2_048)),
+        ("another-model", "low", budget(2_048)),
+        (
+            "claude-3-5-haiku-20241022",
+            "high",
+            (Value::Null, Value::Null),
+        ),
+        ("claude-opus-5-6", "off", (Value::Null, Value::Null)),
+    ] {
+        let mut config = default_config();
+        config.thinking = None;
+        model.clone_into(&mut config.model);
+        let config = config.with_thinking_effort(effort);
+        let mut plan = first_plan();
+        plan.model.clear();
+        let body = encode_messages_request_with_options(&config, &plan, &EncodeOptions::new())
+            .unwrap()
+            .body;
+        assert_eq!(body["thinking"], thinking, "{model} {effort}");
+        assert_eq!(body["output_config"], output_config, "{model} {effort}");
+        let budget = thinking["budget_tokens"].as_u64().unwrap_or(0);
+        assert!(body["max_tokens"].as_u64().unwrap() > budget, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_cut_off_reply_is_an_error_and_its_calls_never_run() {
+    let body = signed_tool_reply(1);
+    let without = |frame_type: &str| {
+        let marker = format!("\"type\":\"{frame_type}\"");
+        let frames: Vec<&str> = body
+            .split_inclusive("\n\n")
+            .filter(|frame| !frame.contains(&marker))
+            .collect();
+        frames.concat()
+    };
+    // The arguments end at the output limit, before the first piece of them.
+    let no_arguments = without("input_json_delta").replace(
+        "\"stop_reason\":\"tool_use\"",
+        "\"stop_reason\":\"max_tokens\"",
+    );
+    assert!(no_arguments.contains("max_tokens"));
+    for (cut_off, expected) in [
+        (without("message_stop"), "before `message_stop`"),
+        (without("content_block_stop"), "inside the arguments"),
+        (no_arguments, "inside the arguments"),
+    ] {
+        let (result, events) = run_chunks(
+            200,
+            Some("text/event-stream"),
+            vec![Ok(cut_off.into_bytes())],
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::Completed(_)
+        )));
+    }
+}
+
+#[tokio::test]
+async fn repeated_ids_of_old_ollama_sessions_become_unique() {
+    let (_, mut messages, ..) = run_tool_loop(2).await;
+    for message in &mut messages {
+        for block in &mut message.content {
+            let call_id = match block {
+                ContentBlock::ToolCall(call) => &mut call.provider_call_id,
+                ContentBlock::ToolResult(result) => &mut result.provider_call_id,
+                _ => continue,
+            };
+            *call_id = Some(ProviderCallId::new("ollama-call-0").unwrap());
+        }
+    }
+    let plan = base_plan(3, messages, Vec::new());
+    let body =
+        encode_messages_request_with_options(&default_config(), &plan, &EncodeOptions::new())
+            .unwrap()
+            .body;
+    let blocks: Vec<&Value> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .collect();
+    for field in ["id", "tool_use_id"] {
+        let ids: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| block[field].as_str())
+            .collect();
+        assert_eq!(ids, ["oms_call_1", "oms_call_2"]);
+    }
 }

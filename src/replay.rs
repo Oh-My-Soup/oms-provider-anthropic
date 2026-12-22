@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use oms_contracts::{ExecutionOwner, LogicalCallId, ProviderCallId, TurnId};
+use oms_contracts::{ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, TurnId};
 pub use oms_provider_support::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, load_verified_payload, store_verified_payload,
 };
@@ -111,6 +111,21 @@ pub struct AnthropicSignedBlocksPayload {
     #[serde(default)]
     pub covered_entries: Vec<u64>,
     pub blocks: Vec<VerbatimSignedBlock>,
+    /// All blocks of the reply in wire order.
+    #[serde(default)]
+    pub layout: Vec<AnthropicReplyBlock>,
+}
+
+/// One block of a reply, in the layout of an [`AnthropicSignedBlocksPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AnthropicReplyBlock {
+    /// The next of the payload's `blocks`.
+    Signed,
+    /// The next text or tool call of the reply in the history, with the digest of its wire JSON.
+    Content { digest: ContentDigest },
+    /// A block that the history does not have. Signed blocks after it are no longer valid.
+    Omitted,
 }
 
 /// Durable payload for `ReplayMode::NativeCompaction` attachments produced by `oms/provider-anthropic`.

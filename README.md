@@ -18,6 +18,12 @@ Set an API key or an OAuth token. If both are set, the API key is used.
 | `ANTHROPIC_OAUTH_TOKEN` | OAuth bearer token |
 | `ANTHROPIC_BASE_URL` | Optional. Replaces `https://api.anthropic.com` |
 
+Signed thinking is sent back only to the same endpoint, account and model family. After a switch to another model, older thinking is left out. The same holds when the system prompt, the tools or an earlier message changed, because Claude rejects thinking that was made with other content.
+
+`--effort` sets adaptive thinking on Claude 4.6 and later, and a thinking budget on older models.
+
+Tool calls from a provider without call IDs, such as Ollama, are replayed with an ID that OMS derives for the request (`oms_call_<number>`). A new reply with a missing or duplicate ID is still rejected.
+
 ## Permissions
 
 - Network: `https://api.anthropic.com`

@@ -22,6 +22,9 @@
 //!   into `ProviderEvent::RefusalDiagnostic` rather than ordinary user-visible replay.
 //! - **RFC-0001 B4 Enforcement**: Rejects batches with duplicate or missing/empty `tool_use.id`
 //!   before execution without fabricating synthetic native IDs.
+//! - **Recovery After a Provider Switch**: Calls in the history that came from a provider without
+//!   native IDs are replayed as `oms_call_<LogicalCallId>`, in the call and its result. These IDs
+//!   exist only in the request.
 
 #![forbid(unsafe_code)]
 
@@ -33,6 +36,7 @@ pub mod parse;
 pub mod projection_constraints;
 pub mod provider;
 pub mod replay;
+pub mod thinking;
 
 pub use cache::{
     BreakpointTarget, CacheBreakpointPlan, EncodedWireBlock, EncodedWireMessage,
@@ -45,7 +49,7 @@ pub use config::{
     DEFAULT_ENCODING_REV, DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT_MS, EXTENDED_CACHE_TTL_BETA,
     EpochProvider, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA,
     LogicalCallIdAllocator, MAX_CACHE_BREAKPOINTS, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    StaticEpochProvider, SystemClock,
+    StaticEpochProvider, SystemClock, model_family,
 };
 pub use encode::{
     ContributionResolver, EncodeOptions, EncodedMessagesRequest, InMemoryContributionResolver,
@@ -61,7 +65,8 @@ pub use projection_constraints::compute_projection_constraints;
 pub use provider::AnthropicMessagesProvider;
 pub use replay::{
     AnthropicCallCorrelation, AnthropicCorrelationPayload, AnthropicNativeCompactionPayload,
-    AnthropicSignedBlockKind, AnthropicSignedBlocksPayload, InMemoryReplayPayloadStore,
-    ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock, load_verified_payload,
-    store_verified_payload,
+    AnthropicReplyBlock, AnthropicSignedBlockKind, AnthropicSignedBlocksPayload,
+    InMemoryReplayPayloadStore, ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock,
+    load_verified_payload, store_verified_payload,
 };
+pub use thinking::AnthropicEffort;
