@@ -931,7 +931,7 @@ fn determine_finish_reason(
     }
     match stop_reason {
         Some("tool_use") => ProviderFinishReason::ToolCalls,
-        Some("max_tokens") => ProviderFinishReason::Length,
+        Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
         Some("refusal") => ProviderFinishReason::Refusal,
         Some("sensitive") => ProviderFinishReason::ContentFilter,
         Some("end_turn" | "stop_sequence" | "compaction" | "pause_turn") | None => {

@@ -2492,3 +2492,19 @@ async fn iterations_without_a_compaction_do_not_hide_the_token_counts() {
         assert_eq!(counted.output_tokens, 7, "{usage}");
     }
 }
+
+#[tokio::test]
+async fn a_reply_that_fills_the_context_window_is_reported_as_cut_off() {
+    let content = json!([{ "type": "text", "text": "Half of" }]);
+    for (stop_reason, expected) in [
+        (
+            "model_context_window_exceeded",
+            ProviderFinishReason::Length,
+        ),
+        ("max_tokens", ProviderFinishReason::Length),
+        ("end_turn", ProviderFinishReason::Stop),
+    ] {
+        let reply = run_json(&content, stop_reason, &Value::Null).await;
+        assert_eq!(reply.finish_reason, expected, "{stop_reason}");
+    }
+}
