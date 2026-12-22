@@ -1453,11 +1453,11 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
 }
 
 // ============================================================================
-// TEST 9 (M4): HTTP Error-Body Credential Scrubbing & Bounded Lazy SSE Parsing
+// TEST 9: HTTP Error-Body Credential Scrubbing & Bounded Lazy SSE Parsing
 // ============================================================================
 
 #[tokio::test]
-async fn test_9_m4_error_body_scrubbing_and_sse_line_body_bounds() {
+async fn test_9_error_body_scrubbing_and_sse_line_body_bounds() {
     let plan = base_plan(
         1,
         vec![msg(
