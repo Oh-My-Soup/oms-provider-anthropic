@@ -680,7 +680,12 @@ async fn finalize_turn(
         match state {
             BlockState::Text { text } => {
                 if !text.is_empty() {
-                    layout.push(content_layout(&text_block(&text))?);
+                    layout.push(if text.trim().is_empty() {
+                        // The encoder leaves it out.
+                        AnthropicReplyBlock::Omitted
+                    } else {
+                        content_layout(&text_block(&text))?
+                    });
                     assistant_content.push(ContentBlock::Text { text });
                 }
             }

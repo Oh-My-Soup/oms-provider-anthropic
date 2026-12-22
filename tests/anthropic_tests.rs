@@ -2544,3 +2544,29 @@ async fn hostile_blocks_give_a_short_error() {
         assert!(error.len() < 512, "{error}");
     }
 }
+
+#[tokio::test]
+async fn text_of_white_space_only_is_not_sent_back() {
+    let call = json!({ "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {} });
+    let blank = json!({ "type": "text", "text": "\n\n" });
+    let content = [thinking_block("sig_a"), blank, call.clone()];
+    assert_eq!(
+        replay_reply(&content, |_| {}).await,
+        [thinking_block("sig_a"), call]
+    );
+
+    let text = |text: &str| ContentBlock::Text {
+        text: text.to_owned(),
+    };
+    let user = msg(1, None, 1, MessageRole::User, vec![text(" \n"), text("Hi")]);
+    let body = encode_messages_request_with_options(
+        &default_config(),
+        &base_plan(1, vec![user], Vec::new()),
+        &EncodeOptions::new(),
+    )
+    .unwrap()
+    .body;
+    let blocks = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0]["text"], "Hi");
+}

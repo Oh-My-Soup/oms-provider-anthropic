@@ -263,7 +263,7 @@ pub fn encode_messages_request_with_options(
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => {
-                            if !text.is_empty() {
+                            if !text.trim().is_empty() {
                                 blocks.push(EncodedWireBlock::CacheableJson(
                                     json!({ "type": "text", "text": text }),
                                 ));
@@ -351,7 +351,8 @@ pub fn encode_messages_request_with_options(
 
                 for block in &msg.content {
                     match block {
-                        ContentBlock::Text { text } if !text.is_empty() => {
+                        // The API refuses a request with a text block of white space only.
+                        ContentBlock::Text { text } if !text.trim().is_empty() => {
                             content.push(text_block(text));
                         }
                         ContentBlock::Text { .. }
