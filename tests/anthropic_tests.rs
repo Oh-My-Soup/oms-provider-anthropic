@@ -2461,3 +2461,34 @@ async fn repeated_ids_of_old_ollama_sessions_become_unique() {
         assert_eq!(ids, ["oms_call_1", "oms_call_2"]);
     }
 }
+
+async fn run_json(content: &Value, stop_reason: &str, usage: &Value) -> ProviderTurnResult {
+    let body = json!({
+        "id": "msg_1", "type": "message", "role": "assistant",
+        "content": content, "stop_reason": stop_reason, "usage": usage
+    });
+    let chunks = vec![Ok(body.to_string().into_bytes())];
+    run_chunks(200, Some("application/json"), chunks)
+        .await
+        .0
+        .unwrap()
+}
+
+#[tokio::test]
+async fn iterations_without_a_compaction_do_not_hide_the_token_counts() {
+    let content = json!([{ "type": "text", "text": "Done." }]);
+    for iterations in [
+        Value::Null,
+        json!([]),
+        json!([{ "type": "message", "input_tokens": 40, "output_tokens": 7 }]),
+    ] {
+        let usage = json!({
+            "input_tokens": 40, "output_tokens": 7, "cache_read_input_tokens": 100,
+            "iterations": iterations
+        });
+        let counted = run_json(&content, "end_turn", &usage).await.usage;
+        assert_eq!(counted.input_tokens, 140, "{usage}");
+        assert_eq!(counted.cached_input_tokens, 100, "{usage}");
+        assert_eq!(counted.output_tokens, 7, "{usage}");
+    }
+}

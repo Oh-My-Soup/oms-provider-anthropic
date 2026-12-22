@@ -20,55 +20,40 @@ impl UsageAccumulator {
         }
         self.seen = true;
 
-        // On compaction responses, sum across sampling iterations when `iterations` includes
-        // a `"compaction"` iteration (per Anthropic billing semantics).
-        if let Some(iterations) = val.get("iterations").and_then(Value::as_array) {
-            if iterations
-                .iter()
-                .any(|it| it.get("type").and_then(Value::as_str) == Some("compaction"))
-            {
-                let mut inp = 0u64;
-                let mut out = 0u64;
-                let mut read = 0u64;
-                let mut write = 0u64;
-                for it in iterations {
-                    inp = inp.saturating_add(
-                        it.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    );
-                    out = out.saturating_add(
-                        it.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-                    );
-                    read = read.saturating_add(
-                        it.get("cache_read_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
-                    write = write.saturating_add(
-                        it.get("cache_creation_input_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
-                }
-                self.uncached_input_tokens = inp;
-                self.output_tokens = out;
-                self.cache_read_input_tokens = read;
-                self.cache_creation_input_tokens = write;
-            }
+        // The totals leave out a compaction (<https://platform.claude.com/docs/en/build-with-claude/compaction-threshold>),
+        // so all iterations are added up when there was one. Otherwise the totals are right.
+        let iterations = val
+            .get("iterations")
+            .and_then(Value::as_array)
+            .filter(|iterations| {
+                iterations
+                    .iter()
+                    .any(|it| it.get("type").and_then(Value::as_str) == Some("compaction"))
+            });
+        if let Some(iterations) = iterations {
+            let sum = |field: &str| {
+                iterations
+                    .iter()
+                    .filter_map(|it| it.get(field).and_then(Value::as_u64))
+                    .fold(0, u64::saturating_add)
+            };
+            self.uncached_input_tokens = sum("input_tokens");
+            self.output_tokens = sum("output_tokens");
+            self.cache_read_input_tokens = sum("cache_read_input_tokens");
+            self.cache_creation_input_tokens = sum("cache_creation_input_tokens");
         } else {
-            if let Some(tokens) = val.get("input_tokens").and_then(Value::as_u64) {
-                self.uncached_input_tokens = tokens;
-            }
-            if let Some(tokens) = val
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-            {
-                self.cache_creation_input_tokens = tokens;
-            }
-            if let Some(tokens) = val.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                self.cache_read_input_tokens = tokens;
-            }
-            if let Some(tokens) = val.get("output_tokens").and_then(Value::as_u64) {
-                self.output_tokens = tokens;
+            for (field, count) in [
+                ("input_tokens", &mut self.uncached_input_tokens),
+                (
+                    "cache_creation_input_tokens",
+                    &mut self.cache_creation_input_tokens,
+                ),
+                ("cache_read_input_tokens", &mut self.cache_read_input_tokens),
+                ("output_tokens", &mut self.output_tokens),
+            ] {
+                if let Some(tokens) = val.get(field).and_then(Value::as_u64) {
+                    *count = tokens;
+                }
             }
         }
 
