@@ -4,8 +4,8 @@ use std::fmt;
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
-    ErrorCodeField, JsonErrorFormat, LogicalCallIdsExhausted, ReplayDigestMismatch,
-    UnresolvedContribution, WireCallIdConflict,
+    ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
+    ReplayDigestMismatch, UnresolvedContribution, WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -82,9 +82,17 @@ pub enum AnthropicError {
     #[error(transparent)]
     UnresolvedContribution(#[from] UnresolvedContribution),
 
+    /// Inline `ImageRef` validation, payload resolution, or base64 wire encoding failed closed.
+    #[error("inline image encoding error: {0}")]
+    ImageEncode(#[from] ImageEncodeError),
+
     /// JSON encoding or decoding failure.
     #[error("JSON codec error: {0}")]
     Json(String),
+
+    /// Pre-delta retry wait or turn execution was cancelled before completion.
+    #[error("Anthropic Messages request cancelled: {0}")]
+    Cancelled(String),
 
     /// Downstream `mpsc::Sender<ProviderEvent>` receiver was dropped mid-stream.
     #[error("provider event stream receiver dropped")]
@@ -135,6 +143,14 @@ impl From<AnthropicError> for SdkError {
             AnthropicError::Broker(sdk_err) => sdk_err,
             AnthropicError::Contract(contract_err) => Self::Contract(contract_err),
             AnthropicError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            AnthropicError::ImageEncode(ref img_err) => match img_err {
+                ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
+                ImageEncodeError::UnsupportedMediaType { .. }
+                | ImageEncodeError::EmptyPayload { .. }
+                | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::DigestMismatch(_) => Self::InvalidArgument(err.to_string()),
+            },
+            AnthropicError::Cancelled(msg) => Self::Cancelled(msg),
             AnthropicError::StreamReceiverClosed => {
                 Self::Cancelled("provider event receiver dropped".to_owned())
             }

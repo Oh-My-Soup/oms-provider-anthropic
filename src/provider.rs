@@ -2,15 +2,26 @@
 //! strictly over the brokered [`oms_sdk::HttpCredentialBroker`] boundary
 //! (RFC-0001 §4.3, §4.4 Slot 1, R9–R11, R19, B4, B5).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::{Future, poll_fn},
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    CredentialScope, HttpBrokerRequest, LogicalCallId, ProjectionConstraints, ProviderEvent,
-    ProviderRequestPlan, ProviderTurnResult,
+    CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
 };
-use oms_provider_support::ResponseBody;
-use oms_sdk::{HttpCredentialBroker, Provider, SdkError};
+use oms_provider_support::{
+    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ResponseBody, RetryPolicy,
+    RetryableHttpOutcome, classify_http_response, evaluate_empty_completion_retry,
+    execute_pre_delta_with_retry,
+};
+use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -23,7 +34,10 @@ use crate::{
         encode_messages_request_with_options,
     },
     error::{AnthropicError, ERROR_FORMAT},
-    parse::{MessagesStreamParser, ParseContext, parse_messages_body},
+    parse::{
+        AttemptEventSink, MessagesStreamParser, ParseContext, PreparedTurn,
+        parse_messages_body_into_prepared,
+    },
     projection_constraints::compute_projection_constraints,
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
 };
@@ -41,6 +55,7 @@ pub struct AnthropicMessagesProvider {
     epoch_provider: Arc<dyn EpochProvider>,
     clock: Arc<dyn Clock>,
     contribution_resolver: Option<Arc<dyn ContributionResolver>>,
+    image_resolver: Option<Arc<dyn ImagePayloadResolver>>,
     replay_store: Arc<dyn ReplayPayloadStore>,
     logical_call_ids: LogicalCallIdAllocator,
 }
@@ -59,6 +74,7 @@ impl AnthropicMessagesProvider {
             epoch_provider: Arc::new(StaticEpochProvider::default()),
             clock: Arc::new(SystemClock),
             contribution_resolver: None,
+            image_resolver: None,
             replay_store: Arc::new(InMemoryReplayPayloadStore::new()),
             logical_call_ids: LogicalCallIdAllocator::default(),
         })
@@ -79,6 +95,19 @@ impl AnthropicMessagesProvider {
     /// Supply an optional [`ContributionResolver`] for frozen [`oms_contracts::InjectionReceipt`]s.
     pub fn with_contribution_resolver(mut self, resolver: Arc<dyn ContributionResolver>) -> Self {
         self.contribution_resolver = Some(resolver);
+        self
+    }
+
+    /// Supply an optional [`ImagePayloadResolver`] for native multimodal
+    /// [`oms_contracts::ContentBlock::ImageRef`] wire encoding.
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImagePayloadResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Override the bounded pre-delta [`RetryPolicy`] configured on this provider.
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.config.retry_policy = retry_policy;
         self
     }
 
@@ -161,6 +190,23 @@ impl AnthropicMessagesProvider {
         })
     }
 
+    fn build_encode_options<'a>(
+        &'a self,
+        request_options: Option<&'a ModelRequestOptions>,
+    ) -> EncodeOptions<'a> {
+        let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
+        if let Some(ref resolver) = self.contribution_resolver {
+            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        }
+        if let Some(ref resolver) = self.image_resolver {
+            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        }
+        if let Some(req_opts) = request_options {
+            encode_opts = encode_opts.with_request_options(req_opts);
+        }
+        encode_opts
+    }
+
     /// Compute provider-specific [`ProjectionConstraints`] reporting exact flat
     /// provider-visible `cacheable_block_positions`, `warm_prefix_boundaries`, atomic
     /// `(tool_use, tool_result)` exchange groups, and protected signed-block/compaction spans.
@@ -168,10 +214,7 @@ impl AnthropicMessagesProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> Result<ProjectionConstraints, AnthropicError> {
-        let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
-        }
+        let encode_opts = self.build_encode_options(None);
         let encoded = encode_messages_request_with_options(&self.config, plan, &encode_opts)?;
         Ok(compute_projection_constraints(
             &self.config,
@@ -186,66 +229,245 @@ impl AnthropicMessagesProvider {
         plan: ProviderRequestPlan,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AnthropicError> {
-        let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
-        if let Some(ref resolver) = self.contribution_resolver {
-            encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
+        self.stream_turn_with_options_typed(plan, ModelRequestOptions::new(), event_tx)
+            .await
+    }
+
+    /// Execute a streaming provider turn with Wave 0 [`ModelRequestOptions`] (service tier,
+    /// cache retention, and sampling parameters) and bounded pre-delta transient HTTP and
+    /// empty-completion retries (`R9`, `R13`, `R19`).
+    pub async fn stream_turn_with_options_typed(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, AnthropicError> {
+        options.validate()?;
+        let encode_opts = self.build_encode_options(Some(&options));
+        let encoded = encode_messages_request_with_options(&self.config, &plan, &encode_opts)?;
+
+        let policy = self.config.retry_policy;
+        let cancel = CancelSignal::never();
+        let sleep_tx = event_tx.clone();
+
+        let prepared = execute_pre_delta_with_retry(
+            &policy,
+            &cancel,
+            self.clock.as_ref(),
+            |delay| sleep_or_receiver_closed(delay, sleep_tx.clone()),
+            |_attempt_number| self.execute_single_attempt(&plan, &encoded, &policy, &event_tx),
+        )
+        .await
+        .map_err(|retry_err| match retry_err {
+            PreDeltaRetryError::Cancelled => {
+                AnthropicError::Cancelled("pre-delta retry cancelled".to_owned())
+            }
+            PreDeltaRetryError::Attempt(err) => err,
+        })?;
+
+        prepared.commit(&event_tx).await
+    }
+
+    async fn execute_single_attempt(
+        &self,
+        plan: &ProviderRequestPlan,
+        encoded: &EncodedMessagesRequest,
+        policy: &RetryPolicy,
+        event_tx: &mpsc::Sender<ProviderEvent>,
+    ) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
+        if event_tx.is_closed() {
+            return PreDeltaAttemptOutcome::FatalError(AnthropicError::StreamReceiverClosed);
         }
 
-        let encoded = encode_messages_request_with_options(&self.config, &plan, &encode_opts)?;
-        let http_req = self.build_http_request(&encoded)?;
+        let http_req = match self.build_http_request(encoded) {
+            Ok(req) => req,
+            Err(err) => return PreDeltaAttemptOutcome::FatalError(err),
+        };
 
-        let response = self
-            .http_broker
-            .execute_http_stream(http_req)
-            .await
-            .map_err(AnthropicError::Broker)?;
+        let response = match self.http_broker.execute_http_stream(http_req).await {
+            Ok(resp) => resp,
+            Err(sdk_err) => return classify_broker_error(sdk_err, false),
+        };
+
+        let status = response.status;
+        let http_outcome =
+            classify_http_response(status, &response.headers, self.clock.now_unix_ms(), policy);
         let mut body = ResponseBody::new(response);
-        let status = body.status();
 
-        if !(200..300).contains(&status) {
-            let (provider_code, body_excerpt) =
-                ERROR_FORMAT.read_http_error(&body.read_error_body().await);
-            return Err(AnthropicError::HttpStatus {
+        match http_outcome {
+            RetryableHttpOutcome::Success => {}
+            RetryableHttpOutcome::Retryable {
                 status,
-                provider_code,
-                body_excerpt,
-            });
+                retry_after,
+            } => {
+                let (provider_code, body_excerpt) =
+                    ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+                return PreDeltaAttemptOutcome::RetryableError {
+                    error: AnthropicError::HttpStatus {
+                        status,
+                        provider_code,
+                        body_excerpt,
+                    },
+                    emitted_any_delta: false,
+                    retry_after,
+                };
+            }
+            RetryableHttpOutcome::NonRetryable { status } => {
+                let (provider_code, body_excerpt) =
+                    ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+                return PreDeltaAttemptOutcome::FatalError(AnthropicError::HttpStatus {
+                    status,
+                    provider_code,
+                    body_excerpt,
+                });
+            }
         }
 
         let parse_ctx = ParseContext {
             turn_id: plan.turn_id,
-            covered_entries: encoded.covered_entries,
-            base_projection_digest: encoded.prefix_digest,
-            compatibility_key: encoded.compatibility_key,
+            covered_entries: encoded.covered_entries.clone(),
+            base_projection_digest: encoded.prefix_digest.clone(),
+            compatibility_key: encoded.compatibility_key.clone(),
             now_unix_ms: self.clock.now_unix_ms(),
         };
 
         let replay_store = Some(self.replay_store.as_ref());
-        if !body.is_sse().await.map_err(AnthropicError::Broker)? {
-            let json = body.read_to_end().await.map_err(AnthropicError::Broker)?;
-            return parse_messages_body(
-                &json,
-                &parse_ctx,
-                &self.logical_call_ids,
-                replay_store,
-                &event_tx,
-            )
-            .await;
-        }
+        let mut sink = AttemptEventSink::new(event_tx);
 
-        let mut parser = MessagesStreamParser::default();
-        while let Some(chunk) = body.next_chunk().await.map_err(AnthropicError::Broker)? {
-            if parser
-                .push_chunk(&chunk, &parse_ctx, &self.logical_call_ids, &event_tx)
-                .await?
-            {
-                break;
+        let is_sse = match body.is_sse().await {
+            Ok(flag) => flag,
+            Err(sdk_err) => return classify_broker_error(sdk_err, sink.emitted_any_delta()),
+        };
+
+        let parse_result = if is_sse {
+            let mut parser = MessagesStreamParser::default();
+            let mut stream_err: Option<AnthropicError> = None;
+            loop {
+                match body.next_chunk().await {
+                    Ok(Some(chunk)) => {
+                        match parser
+                            .push_chunk(&chunk, &parse_ctx, &self.logical_call_ids, &mut sink)
+                            .await
+                        {
+                            Ok(true) => break,
+                            Ok(false) => {}
+                            Err(err) => {
+                                stream_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(sdk_err) => {
+                        return classify_broker_error(sdk_err, sink.emitted_any_delta());
+                    }
+                }
             }
+            match stream_err {
+                Some(err) => Err(err),
+                None => {
+                    parser
+                        .finish(&parse_ctx, &self.logical_call_ids, replay_store, &mut sink)
+                        .await
+                }
+            }
+        } else {
+            match body.read_to_end().await {
+                Ok(json) => {
+                    parse_messages_body_into_prepared(
+                        &json,
+                        &parse_ctx,
+                        &self.logical_call_ids,
+                        replay_store,
+                        &mut sink,
+                    )
+                    .await
+                }
+                Err(sdk_err) => return classify_broker_error(sdk_err, sink.emitted_any_delta()),
+            }
+        };
+
+        match parse_result {
+            Ok(prepared) => {
+                let emitted_any_delta = prepared.emitted_any_delta();
+                let empty_decision = evaluate_empty_completion_retry(
+                    &prepared.result,
+                    emitted_any_delta,
+                    0,
+                    Duration::ZERO,
+                    policy,
+                    0.0,
+                );
+                if empty_decision.should_retry() {
+                    PreDeltaAttemptOutcome::EmptyCompletion {
+                        result: prepared,
+                        emitted_any_delta,
+                    }
+                } else {
+                    PreDeltaAttemptOutcome::Completed(prepared)
+                }
+            }
+            Err(err) => classify_parse_error(err, sink.emitted_any_delta()),
         }
-        parser
-            .finish(&parse_ctx, &self.logical_call_ids, replay_store, &event_tx)
-            .await
     }
+}
+
+fn classify_broker_error(
+    sdk_err: SdkError,
+    emitted_any_delta: bool,
+) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
+    let retryable = matches!(sdk_err, SdkError::TimedOut(_) | SdkError::ConnectionLost(_));
+    let error = AnthropicError::Broker(sdk_err);
+    if retryable {
+        PreDeltaAttemptOutcome::RetryableError {
+            error,
+            emitted_any_delta,
+            retry_after: None,
+        }
+    } else {
+        PreDeltaAttemptOutcome::FatalError(error)
+    }
+}
+
+fn classify_parse_error(
+    err: AnthropicError,
+    emitted_any_delta: bool,
+) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
+    let retryable_sse_error = matches!(
+        &err,
+        AnthropicError::ProviderResponseFailed {
+            code: Some(code),
+            ..
+        } if matches!(
+            code.as_str(),
+            "overloaded_error" | "rate_limit_error" | "api_error"
+        )
+    );
+    if retryable_sse_error {
+        PreDeltaAttemptOutcome::RetryableError {
+            error: err,
+            emitted_any_delta,
+            retry_after: None,
+        }
+    } else {
+        PreDeltaAttemptOutcome::FatalError(err)
+    }
+}
+
+async fn sleep_or_receiver_closed(delay: Duration, event_tx: mpsc::Sender<ProviderEvent>) {
+    if delay.is_zero() || event_tx.is_closed() {
+        return;
+    }
+    let mut sleep_fut = pin!(tokio::time::sleep(delay));
+    let mut closed_fut = pin!(event_tx.closed());
+    poll_fn(|cx| {
+        if closed_fut.as_mut().poll(cx).is_ready() || sleep_fut.as_mut().poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 #[async_trait]
@@ -268,6 +490,17 @@ impl Provider for AnthropicMessagesProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
         self.stream_turn_typed(plan, event_tx)
+            .await
+            .map_err(SdkError::from)
+    }
+
+    async fn stream_turn_with_options(
+        &self,
+        plan: ProviderRequestPlan,
+        options: ModelRequestOptions,
+        event_tx: mpsc::Sender<ProviderEvent>,
+    ) -> Result<ProviderTurnResult, SdkError> {
+        self.stream_turn_with_options_typed(plan, options, event_tx)
             .await
             .map_err(SdkError::from)
     }

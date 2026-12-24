@@ -28,8 +28,8 @@ use oms_provider_anthropic::{
     EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA,
     InMemoryContributionResolver, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
     MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind,
-    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, encode_messages_request_with_options,
-    encode_tool_outcome, parse_messages_stream,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, RetryPolicy,
+    encode_messages_request_with_options, encode_tool_outcome, parse_messages_stream,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::{Value, json};
@@ -1313,7 +1313,11 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
         Ok(sse_ok(err_sse)),
         http_429,
     ]));
-    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let provider = AnthropicMessagesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
 
     let (tx1, _rx1) = mpsc::channel(16);
     let r1 = provider
@@ -1494,7 +1498,11 @@ async fn test_9_error_body_scrubbing_and_sse_line_body_bounds() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_502_raw]));
-    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let provider = AnthropicMessagesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
 
     let (tx1, _rx1) = mpsc::channel(8);
     let err1 = provider
@@ -1671,9 +1679,12 @@ fn streaming_provider(
     let broker = StreamingBroker {
         response: Mutex::new(Some(response)),
     };
-    let provider = AnthropicMessagesProvider::new(default_config(), Arc::new(broker))
-        .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = AnthropicMessagesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }
 

@@ -18,12 +18,17 @@
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole, ProviderCallId,
-    ProviderRequestPlan, ReplayCompatibilityKey, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+    BlobRef, CacheRetention, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
+    MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    SamplingParams, ServiceTier, ToolCallSpec, ToolDescriptor, ToolResultBlock,
+};
+pub use oms_provider_support::{
+    EncodedImageBlock, ImageEncodeError, ImagePayloadResolver, InMemoryImagePayloadResolver,
 };
 use oms_provider_support::{
     extract_host_call_order, full_history_call_ids, plain_text, projection_digest,
-    resolve_request_contributions, scrub_error_label, turn_local_position,
+    resolve_and_encode_image_ref, resolve_request_contributions, scrub_error_label,
+    turn_local_position, validate_image_media_type,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -54,11 +59,14 @@ pub(crate) use reply::{REDACTED_THINKING_REASON, content_layout, text_block, too
 use tool_results::encode_ordered_tool_results;
 pub use tool_results::encode_tool_outcome;
 
-/// Options controlling Anthropic request encoding (contribution lookup & verbatim replay store).
+/// Options controlling Anthropic request encoding (contribution lookup, verbatim replay store,
+/// inline image resolution, and Wave 0 [`ModelRequestOptions`]).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
+    pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
+    pub request_options: Option<&'a ModelRequestOptions>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -66,6 +74,8 @@ impl<'a> EncodeOptions<'a> {
         Self {
             contribution_resolver: None,
             replay_store: None,
+            image_resolver: None,
+            request_options: None,
         }
     }
 
@@ -81,6 +91,50 @@ impl<'a> EncodeOptions<'a> {
         self.replay_store = Some(store);
         self
     }
+
+    /// Supply an [`ImagePayloadResolver`] to wire-encode [`ContentBlock::ImageRef`] as native
+    /// Anthropic base64 `"image"` blocks.
+    pub const fn with_image_resolver(mut self, resolver: &'a dyn ImagePayloadResolver) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    /// Attach Wave 0 [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`, `SamplingParams`).
+    pub const fn with_request_options(mut self, request_options: &'a ModelRequestOptions) -> Self {
+        self.request_options = Some(request_options);
+        self
+    }
+}
+
+/// Map a Wave 0 [`ServiceTier`] hint onto Anthropic's `service_tier` request field.
+///
+/// - [`ServiceTier::Default`] -> `None` (omit field; preserve provider default)
+/// - [`ServiceTier::Fast`] and [`ServiceTier::UltraFast`] -> `Some("auto")` (Priority Tier when available)
+/// - [`ServiceTier::Slow`] -> `Some("standard_only")` (Standard Tier only)
+pub const fn anthropic_service_tier(service_tier: ServiceTier) -> Option<&'static str> {
+    match service_tier {
+        ServiceTier::Default => None,
+        ServiceTier::Fast | ServiceTier::UltraFast => Some("auto"),
+        ServiceTier::Slow => Some("standard_only"),
+    }
+}
+
+pub(crate) fn encode_image_ref_block(
+    blob_ref: &BlobRef,
+    media_type: &str,
+    image_resolver: Option<&dyn ImagePayloadResolver>,
+) -> Result<Value, AnthropicError> {
+    let Some(resolver) = image_resolver else {
+        // Validate MIME type fail-closed even when no image payload resolver is configured.
+        validate_image_media_type(media_type)?;
+        return Err(AnthropicError::ImageEncode(
+            ImageEncodeError::MissingPayload {
+                blob_ref: blob_ref.clone(),
+            },
+        ));
+    };
+    let encoded = resolve_and_encode_image_ref(blob_ref, media_type, resolver, None)?;
+    Ok(encoded.to_anthropic_image_block())
 }
 
 /// Output of [`encode_messages_request`] / [`encode_messages_request_with_options`].
@@ -165,6 +219,9 @@ pub fn encode_messages_request_with_options(
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedMessagesRequest, AnthropicError> {
     config.validate()?;
+    if let Some(request_options) = options.request_options {
+        request_options.validate()?;
+    }
 
     let compat_key = config.compatibility_key_for_model(effective_model(config, plan));
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
@@ -276,10 +333,12 @@ pub fn encode_messages_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            blocks.push(EncodedWireBlock::CacheableJson(json!({
-                                "type": "text",
-                                "text": format!("[image_ref: {media_type} {blob_ref}]"),
-                            })));
+                            let image_block = encode_image_ref_block(
+                                blob_ref,
+                                media_type,
+                                options.image_resolver,
+                            )?;
+                            blocks.push(EncodedWireBlock::CacheableJson(image_block));
                         }
                         ContentBlock::ArtifactRef {
                             blob_ref,
@@ -309,6 +368,7 @@ pub fn encode_messages_request_with_options(
                         &inline_results,
                         &call_id_by_logical,
                         &expected_call_order,
+                        options.image_resolver,
                     )?;
                     result_blocks.extend(blocks);
                     push_or_merge_user_message(
@@ -433,6 +493,7 @@ pub fn encode_messages_request_with_options(
                     &grouped_results,
                     &call_id_by_logical,
                     &expected_call_order,
+                    options.image_resolver,
                 )?;
                 if !result_blocks.is_empty() {
                     push_or_merge_user_message(
@@ -455,18 +516,20 @@ pub fn encode_messages_request_with_options(
     let prefix_digest = prefix.add_messages(&wire_messages)?.clone();
 
     // 7. Compute 4-breakpoint, 20-block lookback cache plan and apply if caching is enabled.
+    let (effective_prompt_caching, effective_cache_ttl) =
+        resolve_cache_settings(config, options.request_options);
     let ack_entries = plan
         .continuation
         .as_ref()
         .map(|continuation| continuation.acknowledged_input.as_slice());
     let cache_plan = plan_cache_breakpoints(&system_blocks, &tools, &wire_messages, ack_entries);
-    if config.enable_prompt_caching {
+    if effective_prompt_caching {
         apply_cache_breakpoints(
             &mut system_blocks,
             &mut tools,
             &mut wire_messages,
             &cache_plan,
-            config.cache_ttl,
+            effective_cache_ttl,
         );
     }
 
@@ -475,7 +538,8 @@ pub fn encode_messages_request_with_options(
         config,
         resolved_replay.carries_signed_compaction,
         resolved_replay.carries_legacy_compaction,
-        config.enable_prompt_caching && !cache_plan.breakpoints.is_empty(),
+        effective_prompt_caching && !cache_plan.breakpoints.is_empty(),
+        effective_cache_ttl,
     );
 
     // 9. Serialize wire body DIRECTLY using `VerbatimJson` for signed blocks so signed bytes
@@ -498,10 +562,31 @@ pub fn encode_messages_request_with_options(
         .and_then(|thinking| thinking.effort)
         .map(|effort| json!({ "effort": effort.as_wire_str() }));
 
+    let sampling = options
+        .request_options
+        .and_then(|req_opts| req_opts.sampling.as_ref());
+    let effective_max_tokens = sampling
+        .and_then(SamplingParams::max_output_tokens)
+        .unwrap_or(config.max_tokens);
+    let temperature = sampling.and_then(SamplingParams::temperature);
+    let top_p = sampling.and_then(SamplingParams::top_p);
+    let top_k = sampling.and_then(SamplingParams::top_k);
+    let stop_sequences = sampling
+        .map(SamplingParams::stop_sequences)
+        .filter(|seqs| !seqs.is_empty());
+    let service_tier = options
+        .request_options
+        .and_then(|req_opts| anthropic_service_tier(req_opts.service_tier));
+
     let wire_request = WireAnthropicRequest {
         model: effective_model(config, plan),
-        max_tokens: config.max_tokens,
+        max_tokens: effective_max_tokens,
         stream: config.stream,
+        service_tier,
+        temperature,
+        top_p,
+        top_k,
+        stop_sequences,
         system: if system_blocks.is_empty() {
             None
         } else {
@@ -552,6 +637,16 @@ struct WireAnthropicRequest<'a> {
     max_tokens: u32,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_sequences: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [Value]>,
@@ -575,11 +670,26 @@ enum WireContentBlockRef<'a> {
     Raw(&'a VerbatimJson),
 }
 
+const fn resolve_cache_settings(
+    config: &AnthropicMessagesConfig,
+    request_options: Option<&ModelRequestOptions>,
+) -> (bool, AnthropicCacheTtl) {
+    match request_options {
+        None => (config.enable_prompt_caching, config.cache_ttl),
+        Some(opts) => match opts.cache_retention {
+            CacheRetention::Default => (config.enable_prompt_caching, config.cache_ttl),
+            CacheRetention::Ephemeral => (true, AnthropicCacheTtl::Default5m),
+            CacheRetention::Persistent => (true, AnthropicCacheTtl::Extended1h),
+        },
+    }
+}
+
 fn compute_required_betas(
     config: &AnthropicMessagesConfig,
     carries_signed_compaction: bool,
     carries_legacy_compaction: bool,
     has_active_cache_breakpoints: bool,
+    effective_cache_ttl: AnthropicCacheTtl,
 ) -> Vec<String> {
     let mut betas: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -604,7 +714,7 @@ fn compute_required_betas(
     if carries_legacy_compaction && !carries_signed_compaction {
         push_beta(LEGACY_COMPACTION_BETA);
     }
-    if has_active_cache_breakpoints && config.cache_ttl == AnthropicCacheTtl::Extended1h {
+    if has_active_cache_breakpoints && effective_cache_ttl == AnthropicCacheTtl::Extended1h {
         push_beta(EXTENDED_CACHE_TTL_BETA);
     }
 

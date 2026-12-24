@@ -4,7 +4,7 @@
 use oms_contracts::{
     ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
 };
-pub use oms_provider_support::LogicalCallIdAllocator;
+pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
     AtomicEpochProvider, Clock, EpochProvider, EpochSnapshot, FixedClock, StaticEpochProvider,
     SystemClock,
@@ -198,6 +198,9 @@ pub struct AnthropicMessagesConfig {
     /// Whether to request SSE streaming (`"stream": true`).
     #[serde(default = "default_true")]
     pub stream: bool,
+    /// Bounded pre-delta retry policy for transient HTTP failures and benign empty completions.
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 fn default_anthropic_version() -> String {
@@ -245,6 +248,7 @@ impl AnthropicMessagesConfig {
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
+            retry_policy: RetryPolicy::default(),
         }
     }
 
@@ -315,6 +319,13 @@ impl AnthropicMessagesConfig {
 
     pub fn with_stream(mut self, stream: bool) -> Self {
         self.stream = stream;
+        self
+    }
+
+    /// Configure the bounded pre-delta [`RetryPolicy`] for transient HTTP and empty-completion
+    /// retries.
+    pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
         self
     }
 

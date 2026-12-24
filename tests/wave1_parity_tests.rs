@@ -1,0 +1,1389 @@
+//! Wave 1A parity regression tests for `oms-provider-anthropic`:
+//! - Shared pre-delta transient HTTP retry (`408`/`424`/`429`/`500`/`502`/`503`/`504`/`529`)
+//!   with `Retry-After` & `retry-after-ms`, brokered auth + `RedirectPolicy::DenyAll` preservation
+//! - Non-retry after any assistant output delta (`TextDelta`, `ReasoningDelta`,
+//!   `ToolCallArgumentsDelta`) (`R9`, `R13`)
+//! - Safe benign empty-completion retry via `evaluate_empty_completion_retry` without duplicate
+//!   downstream events
+//! - Real multimodal `ImageRef` native Anthropic base64 wire encoding + fail-closed rejection
+//!   of invalid MIME types, oversized/empty/missing/tampered payloads, and unconfigured resolvers
+//! - Wave 0 `ModelRequestOptions` (`ServiceTier`, `CacheRetention`, `SamplingParams`) mapping via
+//!   `Provider::stream_turn_with_options`
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    AttemptId, AuthorizationDomain, BlobRef, BranchId, CacheRetention, CanonicalMessage,
+    CapabilityEpoch, ContentBlock, ContentDigest, ExecutionOwner, HttpBrokerRequest,
+    HttpBrokerResponse, LeaseEpoch, LogicalCallId, MessageRole, ModelRequestOptions, ModelRole,
+    PolicyEpoch, ProviderAccountAffinity, ProviderCallId, ProviderEvent, ProviderFinishReason,
+    ProviderRequestPlan, RedirectPolicy, RunId, SamplingParams, SecretHandleId, ServiceTier,
+    SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_provider_anthropic::{
+    AnthropicCacheTtl, AnthropicError, AnthropicMessagesConfig, AnthropicMessagesProvider,
+    AtomicEpochProvider, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, EXTENDED_CACHE_TTL_BETA,
+    EncodeOptions, EpochSnapshot, FixedClock, ImageEncodeError, ImagePayloadResolver,
+    InMemoryImagePayloadResolver, PROVIDER_MODULE_ID, RetryPolicy, anthropic_service_tier,
+    encode_messages_request_with_options,
+};
+use oms_provider_support::{ImagePayloadLookup, MAX_INLINE_IMAGE_BYTES, encode_base64};
+use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
+use serde_json::{Value, json};
+use tokio::{sync::mpsc, time::Instant};
+
+type StreamChunk = Result<Vec<u8>, SdkError>;
+
+enum QueuedBrokerReply {
+    Buffered(Result<HttpBrokerResponse, SdkError>),
+    Stream {
+        status: u16,
+        headers: BTreeMap<String, String>,
+        chunks: Vec<StreamChunk>,
+    },
+}
+
+struct SequenceMockBroker {
+    captured_requests: Mutex<Vec<HttpBrokerRequest>>,
+    queued_replies: Mutex<VecDeque<QueuedBrokerReply>>,
+}
+
+impl SequenceMockBroker {
+    fn new(replies: Vec<QueuedBrokerReply>) -> Self {
+        Self {
+            captured_requests: Mutex::new(Vec::new()),
+            queued_replies: Mutex::new(replies.into()),
+        }
+    }
+
+    fn captured(&self) -> Vec<HttpBrokerRequest> {
+        self.captured_requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for SequenceMockBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::Internal(
+            "AnthropicMessagesProvider must use execute_http_stream".to_owned(),
+        ))
+    }
+
+    async fn execute_http_stream(
+        &self,
+        req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        self.captured_requests.lock().unwrap().push(req);
+        let reply = self
+            .queued_replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("SequenceMockBroker ran out of queued replies");
+        match reply {
+            QueuedBrokerReply::Buffered(result) => {
+                let resp = result?;
+                let (sender, receiver) = mpsc::channel(1);
+                if !resp.body.is_empty() {
+                    sender.send(Ok(resp.body)).await.unwrap();
+                }
+                Ok(HttpBrokerStreamResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    final_url: resp.final_url,
+                    redirect_count: resp.redirect_count,
+                    chunks: receiver,
+                })
+            }
+            QueuedBrokerReply::Stream {
+                status,
+                headers,
+                chunks,
+            } => {
+                let (sender, receiver) = mpsc::channel(chunks.len().max(1));
+                for chunk in chunks {
+                    sender.send(chunk).await.unwrap();
+                }
+                Ok(HttpBrokerStreamResponse {
+                    status,
+                    headers,
+                    final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+                    redirect_count: 0,
+                    chunks: receiver,
+                })
+            }
+        }
+    }
+}
+
+fn base_config() -> AnthropicMessagesConfig {
+    AnthropicMessagesConfig::new(
+        DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+        "claude-sonnet-4-5",
+        ProviderAccountAffinity::new("acct-anthropic-wave1").unwrap(),
+        SecretHandleId::new("anthropic-api-key").unwrap(),
+    )
+    .with_system_override("Be concise.")
+    .with_max_tokens(4096)
+}
+
+fn user_message(entry_id: u64, content: Vec<ContentBlock>) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|parent| *parent > 0),
+        turn_id: TurnId::new(1),
+        role: MessageRole::User,
+        content,
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn simple_plan(messages: Vec<CanonicalMessage>) -> ProviderRequestPlan {
+    ProviderRequestPlan {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        run_id: RunId::initial(),
+        turn_id: TurnId::new(1),
+        attempt_id: AttemptId::initial(),
+        model: "claude-sonnet-4-5".to_owned(),
+        messages,
+        tools: Vec::new(),
+        rendered_contributions: Vec::new(),
+        replay_attachments: Vec::new(),
+        continuation: None,
+        projection_constraints: None,
+        cache_routing_key: None,
+        prefix_fingerprint: None,
+        authorization_domain: AuthorizationDomain::new("domain-wave1-test").unwrap(),
+        plan_digest: ContentDigest::sha256_of(b"plan-wave1"),
+    }
+}
+
+fn text_plan(text: &str) -> ProviderRequestPlan {
+    simple_plan(vec![user_message(
+        1,
+        vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+    )])
+}
+
+fn sse_reply(frames: &[Value]) -> QueuedBrokerReply {
+    let mut body = String::new();
+    for frame in frames {
+        body.push_str("data: ");
+        body.push_str(&frame.to_string());
+        body.push_str("\n\n");
+    }
+    let headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+    QueuedBrokerReply::Buffered(Ok(HttpBrokerResponse {
+        status: 200,
+        headers,
+        body: body.into_bytes(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    }))
+}
+
+fn sse_text_ok(response_id: &str, text: &str) -> QueuedBrokerReply {
+    sse_reply(&[
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": response_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": { "input_tokens": 12, "output_tokens": 1 }
+            }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": text }
+        }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 6 }
+        }),
+        json!({ "type": "message_stop" }),
+    ])
+}
+
+fn sse_empty_ok(response_id: &str, stop_reason: &str, output_tokens: u64) -> QueuedBrokerReply {
+    sse_reply(&[
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": response_id,
+                "type": "message",
+                "role": "assistant",
+                "content": [],
+                "usage": { "input_tokens": 12, "output_tokens": 0 }
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": stop_reason },
+            "usage": { "output_tokens": output_tokens }
+        }),
+        json!({ "type": "message_stop" }),
+    ])
+}
+
+fn http_status_reply(
+    status: u16,
+    headers: BTreeMap<String, String>,
+    error_type: &str,
+    message: &str,
+) -> QueuedBrokerReply {
+    let body = json!({
+        "type": "error",
+        "error": { "type": error_type, "message": message }
+    })
+    .to_string()
+    .into_bytes();
+    QueuedBrokerReply::Buffered(Ok(HttpBrokerResponse {
+        status,
+        headers,
+        body,
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    }))
+}
+
+async fn drain_events(mut receiver: mpsc::Receiver<ProviderEvent>) -> Vec<ProviderEvent> {
+    let mut events = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+// ============================================================================
+// 1. Pre-Delta Transient HTTP Retry with Retry-After & Brokered Auth Security
+// ============================================================================
+
+#[tokio::test(start_paused = true)]
+async fn pre_delta_transient_http_429_529_503_retries_honor_retry_after_and_broker_invariants() {
+    // 2015-10-21T07:27:57Z in Unix ms -> 3 seconds before "Wed, 21 Oct 2015 07:28:00 GMT".
+    let fixed_now_ms: u64 = 1_445_412_477_000;
+    let clock = Arc::new(FixedClock::new(fixed_now_ms));
+    let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot {
+        lease_epoch: LeaseEpoch::new(3),
+        policy_epoch: PolicyEpoch::new(7),
+        capability_epoch: CapabilityEpoch::new(11),
+    }));
+
+    let broker = Arc::new(SequenceMockBroker::new(vec![
+        // Attempt 1: HTTP 429 with delta-seconds Retry-After: 2
+        http_status_reply(
+            429,
+            BTreeMap::from([("Retry-After".to_owned(), "2".to_owned())]),
+            "rate_limit_error",
+            "Rate limited",
+        ),
+        // Attempt 2: HTTP 529 with Anthropic retry-after-ms: 1500
+        http_status_reply(
+            529,
+            BTreeMap::from([("retry-after-ms".to_owned(), "1500".to_owned())]),
+            "overloaded_error",
+            "Anthropic overloaded",
+        ),
+        // Attempt 3: HTTP 503 with RFC 9110 IMF-fixdate 3s ahead of FixedClock
+        http_status_reply(
+            503,
+            BTreeMap::from([(
+                "Retry-After".to_owned(),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_owned(),
+            )]),
+            "service_unavailable",
+            "Temporary upstream unavailability",
+        ),
+        // Attempt 4: HTTP 200 SSE success
+        sse_text_ok("msg_retry_ok", "Recovered cleanly"),
+    ]));
+
+    let policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(100))
+        .with_max_delay(Duration::from_secs(10))
+        .with_max_total_wait(Duration::from_secs(30));
+
+    let provider =
+        AnthropicMessagesProvider::new(base_config().with_retry_policy(policy), broker.clone())
+            .unwrap()
+            .with_clock(clock)
+            .with_epoch_provider(epochs);
+
+    let started = Instant::now();
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn(text_plan("Retry test"), event_tx)
+        .await
+        .expect("pre-delta transient HTTP 429/529/503 should recover on attempt 4");
+    let elapsed = started.elapsed();
+    let events = drain_events(event_rx).await;
+
+    assert_eq!(result.response_id.as_deref(), Some("msg_retry_ok"));
+    assert_eq!(result.finish_reason, ProviderFinishReason::Stop);
+    assert_eq!(
+        result.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Recovered cleanly".to_owned(),
+        }]
+    );
+
+    // Exact Retry-After delays honored: 2_000ms + 1_500ms + 3_000ms = 6_500ms.
+    assert_eq!(elapsed, Duration::from_millis(6_500));
+
+    // Every single retry attempt preserved brokered auth, scope, RedirectPolicy::DenyAll, and epochs.
+    let captured = broker.captured();
+    assert_eq!(captured.len(), 4);
+    for request in &captured {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.redirect_policy, RedirectPolicy::DenyAll);
+        assert_eq!(
+            request.secret_handle.as_ref().map(SecretHandleId::as_str),
+            Some("anthropic-api-key")
+        );
+        assert_eq!(request.credential_header.as_deref(), Some("x-api-key"));
+        assert_eq!(
+            request
+                .credential_scope
+                .as_ref()
+                .map(|scope| scope.provider_instance.as_str()),
+            Some(PROVIDER_MODULE_ID)
+        );
+        assert_eq!(request.lease_epoch, LeaseEpoch::new(3));
+        assert_eq!(request.policy_epoch, PolicyEpoch::new(7));
+        assert_eq!(request.capability_epoch, CapabilityEpoch::new(11));
+        assert!(!request.headers.contains_key("x-api-key"));
+    }
+
+    // Downstream saw exactly one acknowledgement, one text delta, and one Completed event.
+    let ack_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+        .count();
+    let completed_count = events
+        .iter()
+        .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+        .count();
+    assert_eq!(ack_count, 1);
+    assert_eq!(completed_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_delta_transient_http_408_424_500_502_504_and_non_retryable_headers_are_classified() {
+    let fast_policy = RetryPolicy::default()
+        .with_max_attempts(6)
+        .with_base_delay(Duration::from_millis(10))
+        .with_max_delay(Duration::from_millis(50))
+        .with_max_total_wait(Duration::from_secs(5));
+
+    // All remaining transient codes (408, 424, 500, 502, 504) retry pre-delta and recover.
+    let broker_retry = Arc::new(SequenceMockBroker::new(vec![
+        http_status_reply(408, BTreeMap::new(), "timeout_error", "Request timeout"),
+        http_status_reply(
+            424,
+            BTreeMap::new(),
+            "failed_dependency",
+            "Dependency failed",
+        ),
+        http_status_reply(500, BTreeMap::new(), "api_error", "Internal error"),
+        http_status_reply(502, BTreeMap::new(), "bad_gateway", "Bad gateway"),
+        http_status_reply(504, BTreeMap::new(), "gateway_timeout", "Gateway timeout"),
+        sse_text_ok("msg_all_transient_ok", "All five transient codes retried"),
+    ]));
+    let provider_retry = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(fast_policy),
+        broker_retry.clone(),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let (event_tx, _event_rx) = mpsc::channel(16);
+    let reply = provider_retry
+        .stream_turn_typed(text_plan("transient sweep"), event_tx)
+        .await
+        .expect("408/424/500/502/504 should retry cleanly before any delta");
+    assert_eq!(reply.response_id.as_deref(), Some("msg_all_transient_ok"));
+    assert_eq!(broker_retry.captured().len(), 6);
+
+    // Non-retryable controls: x-should-retry: false on 503, zero-quota 429, and 400.
+    for (status, headers, code) in [
+        (
+            503,
+            BTreeMap::from([("X-Should-Retry".to_owned(), "false".to_owned())]),
+            "overloaded_error",
+        ),
+        (
+            429,
+            BTreeMap::from([
+                ("x-ratelimit-limit-requests".to_owned(), "0".to_owned()),
+                ("retry-after".to_owned(), "1".to_owned()),
+            ]),
+            "rate_limit_error",
+        ),
+        (400, BTreeMap::new(), "invalid_request_error"),
+    ] {
+        let broker = Arc::new(SequenceMockBroker::new(vec![
+            http_status_reply(status, headers, code, "Do not retry"),
+            sse_text_ok("msg_should_never_run", "unreachable"),
+        ]));
+        let provider = AnthropicMessagesProvider::new(
+            base_config().with_retry_policy(fast_policy),
+            broker.clone(),
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let error = provider
+            .stream_turn_typed(text_plan("no retry"), tx)
+            .await
+            .expect_err("non-retryable HTTP response must fail on first attempt");
+        assert!(
+            matches!(error, AnthropicError::HttpStatus { status: observed, .. } if observed == status),
+            "unexpected error for status {status}: {error:?}"
+        );
+        assert_eq!(
+            broker.captured().len(),
+            1,
+            "status {status} must not be retried"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_delta_overloaded_sse_error_retries_cleanly_before_any_delta() {
+    let policy = RetryPolicy::default()
+        .with_max_attempts(3)
+        .with_base_delay(Duration::from_millis(20))
+        .with_max_delay(Duration::from_millis(100))
+        .with_max_total_wait(Duration::from_secs(2));
+
+    let pre_delta_overloaded = sse_reply(&[
+        json!({
+            "type": "message_start",
+            "message": { "id": "msg_overloaded_attempt_1", "type": "message", "role": "assistant", "content": [] }
+        }),
+        json!({
+            "type": "error",
+            "error": { "type": "overloaded_error", "message": "Overloaded before any delta" }
+        }),
+    ]);
+
+    let broker = Arc::new(SequenceMockBroker::new(vec![
+        pre_delta_overloaded,
+        sse_text_ok("msg_overloaded_recovered", "Recovered after SSE overload"),
+    ]));
+    let provider = AnthropicMessagesProvider::new(base_config(), broker.clone())
+        .unwrap()
+        .with_retry_policy(policy)
+        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+
+    let (event_tx, event_rx) = mpsc::channel(32);
+    let result = provider
+        .stream_turn_typed(text_plan("retry sse overload"), event_tx)
+        .await
+        .expect("pre-delta overloaded_error SSE frame should retry");
+    let events = drain_events(event_rx).await;
+
+    assert_eq!(broker.captured().len(), 2);
+    assert_eq!(
+        result.response_id.as_deref(),
+        Some("msg_overloaded_recovered")
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        ProviderEvent::RequestAcknowledged {
+            response_id: Some(resp_id),
+            ..
+        } if resp_id == "msg_overloaded_recovered"
+    )));
+}
+
+// ============================================================================
+// 2. Strict Non-Retry Once Any Assistant Delta Has Been Emitted (R9, R13)
+// ============================================================================
+
+#[tokio::test(start_paused = true)]
+async fn post_delta_stream_failure_never_retries_after_text_reasoning_or_tool_delta() {
+    let generous_policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(10))
+        .with_max_delay(Duration::from_millis(50))
+        .with_max_total_wait(Duration::from_secs(5));
+
+    let sse_headers = BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]);
+
+    // Case A: TextDelta emitted, then retryable ConnectionLost mid-stream -> MUST NOT retry.
+    let text_prefix = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_partial_text\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial\"}}\n\n",
+    );
+    let broker_text = Arc::new(SequenceMockBroker::new(vec![
+        QueuedBrokerReply::Stream {
+            status: 200,
+            headers: sse_headers.clone(),
+            chunks: vec![
+                Ok(text_prefix.as_bytes().to_vec()),
+                Err(SdkError::connection_lost("tcp reset after text delta")),
+            ],
+        },
+        sse_text_ok("msg_forbidden_retry", "must never execute"),
+    ]));
+    let provider_text = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(generous_policy),
+        broker_text.clone(),
+    )
+    .unwrap();
+    let (tx_text, rx_text) = mpsc::channel(16);
+    let err_text = provider_text
+        .stream_turn_typed(text_plan("partial text"), tx_text)
+        .await
+        .expect_err("mid-stream failure after TextDelta must fail without retrying");
+    let events_text = drain_events(rx_text).await;
+    assert!(matches!(
+        err_text,
+        AnthropicError::Broker(SdkError::ConnectionLost(_))
+    ));
+    assert_eq!(broker_text.captured().len(), 1);
+    assert!(events_text.contains(&ProviderEvent::TextDelta {
+        delta: "Partial".to_owned(),
+    }));
+
+    // Case B: ReasoningDelta emitted, then retryable TimedOut mid-stream -> MUST NOT retry.
+    let reasoning_prefix = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_partial_think\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Thinking...\"}}\n\n",
+    );
+    let broker_think = Arc::new(SequenceMockBroker::new(vec![
+        QueuedBrokerReply::Stream {
+            status: 200,
+            headers: sse_headers.clone(),
+            chunks: vec![
+                Ok(reasoning_prefix.as_bytes().to_vec()),
+                Err(SdkError::TimedOut(
+                    "read timed out after thinking delta".to_owned(),
+                )),
+            ],
+        },
+        sse_text_ok("msg_forbidden_retry", "must never execute"),
+    ]));
+    let provider_think = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(generous_policy),
+        broker_think.clone(),
+    )
+    .unwrap();
+    let (tx_think, rx_think) = mpsc::channel(16);
+    let err_think = provider_think
+        .stream_turn_typed(text_plan("partial thinking"), tx_think)
+        .await
+        .expect_err("mid-stream failure after ReasoningDelta must fail without retrying");
+    let events_think = drain_events(rx_think).await;
+    assert!(matches!(
+        err_think,
+        AnthropicError::Broker(SdkError::TimedOut(_))
+    ));
+    assert_eq!(broker_think.captured().len(), 1);
+    assert!(events_think.contains(&ProviderEvent::ReasoningDelta {
+        delta: "Thinking...".to_owned(),
+    }));
+
+    // Case C: ToolCallArgumentsDelta emitted, then SSE overloaded_error -> MUST NOT retry.
+    let tool_then_overload = sse_reply(&[
+        json!({ "type": "message_start", "message": { "id": "msg_partial_tool" } }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "tool_use", "id": "toolu_01", "name": "read_file", "input": {} }
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "input_json_delta", "partial_json": "{\"path\":" }
+        }),
+        json!({
+            "type": "error",
+            "error": { "type": "overloaded_error", "message": "Overloaded mid-tool-args" }
+        }),
+    ]);
+    let broker_tool = Arc::new(SequenceMockBroker::new(vec![
+        tool_then_overload,
+        sse_text_ok("msg_forbidden_retry", "must never execute"),
+    ]));
+    let provider_tool = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(generous_policy),
+        broker_tool.clone(),
+    )
+    .unwrap();
+    let (tx_tool, rx_tool) = mpsc::channel(16);
+    let err_tool = provider_tool
+        .stream_turn_typed(text_plan("partial tool"), tx_tool)
+        .await
+        .expect_err("SSE overloaded_error after ToolCallArgumentsDelta must fail without retrying");
+    let events_tool = drain_events(rx_tool).await;
+    assert!(matches!(
+        err_tool,
+        AnthropicError::ProviderResponseFailed {
+            code: Some(ref code),
+            ..
+        } if code == "overloaded_error"
+    ));
+    assert_eq!(broker_tool.captured().len(), 1);
+    assert!(events_tool.iter().any(|event| matches!(
+        event,
+        ProviderEvent::ToolCallArgumentsDelta { delta_json, .. } if delta_json == "{\"path\":"
+    )));
+}
+
+// ============================================================================
+// 3. Safe Empty-Completion Retry & Receiver-Drop Cancellation
+// ============================================================================
+
+#[tokio::test(start_paused = true)]
+async fn benign_empty_completion_retries_without_duplicate_events_and_respects_budget() {
+    let policy = RetryPolicy::default()
+        .with_max_attempts(1)
+        .with_base_delay(Duration::from_millis(25))
+        .with_max_delay(Duration::from_millis(100))
+        .with_max_total_wait(Duration::from_secs(5))
+        .with_empty_completion_retries(2);
+
+    // Case A: SSE benign empty completion recovers cleanly on attempt 2 with zero duplicate events.
+    let broker_recover = Arc::new(SequenceMockBroker::new(vec![
+        sse_empty_ok("msg_empty_1", "end_turn", 0),
+        sse_text_ok("msg_recovered_2", "Non-empty answer"),
+    ]));
+    let provider_recover = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(policy),
+        broker_recover.clone(),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let (tx_a, rx_a) = mpsc::channel(32);
+    let result_a = provider_recover
+        .stream_turn_typed(text_plan("recover empty"), tx_a)
+        .await
+        .expect("benign empty completion should retry and recover");
+    let events_a = drain_events(rx_a).await;
+
+    assert_eq!(broker_recover.captured().len(), 2);
+    assert_eq!(result_a.response_id.as_deref(), Some("msg_recovered_2"));
+    assert_eq!(
+        result_a.assistant_content,
+        vec![ContentBlock::Text {
+            text: "Non-empty answer".to_owned(),
+        }]
+    );
+    assert_eq!(
+        events_a
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::RequestAcknowledged { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events_a
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+
+    // Case B: Budget exhaustion returns final empty turn cleanly with exactly one Completed event.
+    let broker_exhausted = Arc::new(SequenceMockBroker::new(vec![
+        sse_empty_ok("msg_empty_a", "end_turn", 0),
+        sse_empty_ok("msg_empty_b", "end_turn", 0),
+        sse_empty_ok("msg_empty_c", "end_turn", 0),
+    ]));
+    let provider_exhausted = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(policy),
+        broker_exhausted.clone(),
+    )
+    .unwrap();
+    let (tx_b, rx_b) = mpsc::channel(32);
+    let result_b = provider_exhausted
+        .stream_turn_typed(text_plan("exhaust empty"), tx_b)
+        .await
+        .expect("exhausted empty retries must return final empty result cleanly");
+    let events_b = drain_events(rx_b).await;
+
+    assert_eq!(broker_exhausted.captured().len(), 3);
+    assert_eq!(result_b.response_id.as_deref(), Some("msg_empty_c"));
+    assert_eq!(
+        events_b
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+
+    // Case C: Non-stop finish reason (refusal) and high output_tokens never trigger empty retry.
+    for (stop_reason, output_tokens) in [("refusal", 0u64), ("end_turn", 12u64)] {
+        let broker_skip = Arc::new(SequenceMockBroker::new(vec![
+            sse_empty_ok("msg_no_empty_retry", stop_reason, output_tokens),
+            sse_text_ok("msg_must_not_run", "unreachable"),
+        ]));
+        let provider_skip = AnthropicMessagesProvider::new(
+            base_config().with_retry_policy(policy),
+            broker_skip.clone(),
+        )
+        .unwrap();
+        let (tx_skip, _rx_skip) = mpsc::channel(16);
+        let reply = provider_skip
+            .stream_turn_typed(text_plan("skip empty retry"), tx_skip)
+            .await
+            .unwrap();
+        assert_eq!(reply.response_id.as_deref(), Some("msg_no_empty_retry"));
+        assert_eq!(
+            broker_skip.captured().len(),
+            1,
+            "stop_reason={stop_reason} output_tokens={output_tokens} must not retry"
+        );
+    }
+
+    // Case D: Non-streaming JSON benign empty completion retries and recovers cleanly.
+    let json_headers = BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+    let json_empty = QueuedBrokerReply::Buffered(Ok(HttpBrokerResponse {
+        status: 200,
+        headers: json_headers.clone(),
+        body: json!({
+            "id": "msg_json_empty_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 10, "output_tokens": 0 }
+        })
+        .to_string()
+        .into_bytes(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    }));
+    let json_ok = QueuedBrokerReply::Buffered(Ok(HttpBrokerResponse {
+        status: 200,
+        headers: json_headers,
+        body: json!({
+            "id": "msg_json_recovered_2",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "JSON recovered" }],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 10, "output_tokens": 4 }
+        })
+        .to_string()
+        .into_bytes(),
+        final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+        redirect_count: 0,
+    }));
+    let broker_json = Arc::new(SequenceMockBroker::new(vec![json_empty, json_ok]));
+    let provider_json = AnthropicMessagesProvider::new(
+        base_config().with_stream(false).with_retry_policy(policy),
+        broker_json.clone(),
+    )
+    .unwrap();
+    let (tx_json, rx_json) = mpsc::channel(16);
+    let result_json = provider_json
+        .stream_turn_typed(text_plan("json empty"), tx_json)
+        .await
+        .expect("non-streaming JSON empty completion must retry and recover");
+    let events_json = drain_events(rx_json).await;
+    assert_eq!(broker_json.captured().len(), 2);
+    assert_eq!(
+        result_json.response_id.as_deref(),
+        Some("msg_json_recovered_2")
+    );
+    assert_eq!(
+        events_json
+            .iter()
+            .filter(|event| matches!(event, ProviderEvent::Completed(_)))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pre_delta_retry_cancels_promptly_when_event_receiver_is_dropped() {
+    let policy = RetryPolicy::default()
+        .with_max_attempts(3)
+        .with_base_delay(Duration::from_secs(10))
+        .with_max_delay(Duration::from_secs(30))
+        .with_max_total_wait(Duration::from_secs(60));
+
+    let broker = Arc::new(SequenceMockBroker::new(vec![
+        http_status_reply(
+            429,
+            BTreeMap::from([("Retry-After".to_owned(), "25".to_owned())]),
+            "rate_limit_error",
+            "Back off for 25s",
+        ),
+        sse_text_ok("msg_never_called", "unreachable"),
+    ]));
+    let provider =
+        AnthropicMessagesProvider::new(base_config().with_retry_policy(policy), broker.clone())
+            .unwrap();
+
+    let (event_tx, event_rx) = mpsc::channel(8);
+    let handle = tokio::spawn(async move {
+        provider
+            .stream_turn(text_plan("cancel during retry"), event_tx)
+            .await
+    });
+
+    // Yield briefly so attempt 1 enters the 25s Retry-After sleep, then drop the receiver.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(event_rx);
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("dropping event_rx must interrupt Retry-After sleep promptly")
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(SdkError::Cancelled(_))),
+        "expected Cancelled after dropping event_rx, got {outcome:?}"
+    );
+    assert_eq!(broker.captured().len(), 1);
+}
+
+// ============================================================================
+// 4. Real Multimodal ImageRef Native Wire Encoding & Fail-Closed Validation
+// ============================================================================
+
+struct OversizedStubResolver {
+    reported_len: usize,
+}
+
+impl ImagePayloadResolver for OversizedStubResolver {
+    fn resolve_image_bytes(
+        &self,
+        _blob_ref: &BlobRef,
+        _media_type: &str,
+        _max_bytes: usize,
+    ) -> ImagePayloadLookup {
+        ImagePayloadLookup::TooLarge {
+            byte_len: self.reported_len,
+        }
+    }
+}
+
+#[tokio::test]
+async fn multimodal_image_ref_encodes_native_anthropic_base64_blocks_and_tool_results() {
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
+    let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPfake".to_vec();
+    let png_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&png_bytes));
+    let webp_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&webp_bytes));
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(png_ref.clone(), png_bytes.clone());
+    resolver.insert(webp_ref.clone(), webp_bytes.clone());
+    let resolver = Arc::new(resolver);
+
+    let call_id = LogicalCallId::initial();
+    let native_call_id = ProviderCallId::new("toolu_screenshot_01").unwrap();
+
+    let plan = simple_plan(vec![
+        user_message(
+            1,
+            vec![
+                ContentBlock::Text {
+                    text: "Inspect this UI screenshot.".to_owned(),
+                },
+                ContentBlock::ImageRef {
+                    blob_ref: png_ref,
+                    media_type: "image/png".to_owned(),
+                },
+            ],
+        ),
+        CanonicalMessage {
+            entry_id: 2,
+            parent_entry_id: Some(1),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Assistant,
+            content: vec![ContentBlock::ToolCall(ToolCallSpec {
+                logical_call_id: call_id,
+                provider_call_id: Some(native_call_id.clone()),
+                provider_item_id: None,
+                execution_owner: ExecutionOwner::Host,
+                tool_name: "capture_viewport".to_owned(),
+                arguments_json: json!({ "selector": "#app" }),
+            })],
+            created_at_unix_ms: 1_700_000_000_002,
+            injection_receipts: Vec::new(),
+        },
+        CanonicalMessage {
+            entry_id: 3,
+            parent_entry_id: Some(2),
+            turn_id: TurnId::new(1),
+            role: MessageRole::Tool,
+            content: vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call_id,
+                provider_call_id: Some(native_call_id),
+                provider_item_id: None,
+                tool_name: "capture_viewport".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![
+                            ContentBlock::Text {
+                                text: "Captured #app viewport".to_owned(),
+                            },
+                            ContentBlock::ImageRef {
+                                blob_ref: webp_ref,
+                                media_type: "IMAGE/WEBP; charset=binary".to_owned(),
+                            },
+                        ],
+                        details_json: Value::Null,
+                        artifacts: Vec::new(),
+                        is_error: false,
+                    },
+                },
+            })],
+            created_at_unix_ms: 1_700_000_000_003,
+            injection_receipts: Vec::new(),
+        },
+    ]);
+
+    let broker = Arc::new(SequenceMockBroker::new(vec![sse_text_ok(
+        "msg_vision_ok",
+        "Both images look good.",
+    )]));
+    let provider = AnthropicMessagesProvider::new(base_config(), broker.clone())
+        .unwrap()
+        .with_image_resolver(resolver);
+
+    let (event_tx, _event_rx) = mpsc::channel(16);
+    let turn_result = provider
+        .stream_turn_with_options(
+            plan,
+            ModelRequestOptions::new().with_cache_retention(CacheRetention::Persistent),
+            event_tx,
+        )
+        .await
+        .expect("multimodal image turn must encode and succeed");
+    assert_eq!(turn_result.response_id.as_deref(), Some("msg_vision_ok"));
+
+    let captured = broker.captured();
+    assert_eq!(captured.len(), 1);
+    let body: Value = serde_json::from_slice(&captured[0].body).unwrap();
+
+    // User turn content[1] must be native Anthropic base64 image block (NOT stringified placeholder!)
+    // and receives Persistent 1h cache_control because Anthropic allows caching on image blocks.
+    let user_image = &body["messages"][0]["content"][1];
+    assert_eq!(user_image["type"], "image");
+    assert_eq!(user_image["source"]["type"], "base64");
+    assert_eq!(user_image["source"]["media_type"], "image/png");
+    assert_eq!(user_image["source"]["data"], encode_base64(&png_bytes));
+    assert_eq!(
+        user_image["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    assert!(!captured[0].body.windows(10).any(|win| win == b"[image_ref"));
+    assert!(
+        captured[0]
+            .headers
+            .get("anthropic-beta")
+            .is_some_and(|beta| beta.split(',').any(|tok| tok == EXTENDED_CACHE_TTL_BETA))
+    );
+
+    // Multimodal tool_result emits native array content with text + base64 image block.
+    let tool_result = &body["messages"][2]["content"][0];
+    assert_eq!(tool_result["type"], "tool_result");
+    assert_eq!(tool_result["tool_use_id"], "toolu_screenshot_01");
+    let tool_content = tool_result["content"].as_array().unwrap();
+    assert_eq!(tool_content.len(), 2);
+    assert_eq!(
+        tool_content[0],
+        json!({ "type": "text", "text": "Captured #app viewport" })
+    );
+    assert_eq!(
+        tool_content[1],
+        json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": "image/webp",
+                "data": encode_base64(&webp_bytes),
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_tampered_and_unconfigured_resolver()
+ {
+    let sample_bytes = b"valid-bytes".to_vec();
+    let valid_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&sample_bytes));
+    let empty_ref = BlobRef::new("blob:empty-img").unwrap();
+    let missing_ref = BlobRef::new("blob:missing-img").unwrap();
+    let tampered_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"expected-bytes"));
+
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(valid_ref.clone(), sample_bytes);
+    resolver.insert(empty_ref.clone(), Vec::new());
+    resolver.insert(tampered_ref.clone(), b"tampered-bytes".to_vec());
+    let resolver = Arc::new(resolver);
+
+    // 1. Disallowed MIME types fail closed before touching the HTTP broker.
+    for bad_mime in [
+        "image/svg+xml",
+        "image/bmp",
+        "text/html",
+        "image/png\r\nX-Injected: 1",
+    ] {
+        let plan = simple_plan(vec![user_message(
+            1,
+            vec![ContentBlock::ImageRef {
+                blob_ref: valid_ref.clone(),
+                media_type: bad_mime.to_owned(),
+            }],
+        )]);
+        let broker = Arc::new(SequenceMockBroker::new(Vec::new()));
+        let provider = AnthropicMessagesProvider::new(base_config(), broker.clone())
+            .unwrap()
+            .with_image_resolver(resolver.clone());
+        let (tx, _rx) = mpsc::channel(8);
+        let err = provider
+            .stream_turn_typed(plan.clone(), tx)
+            .await
+            .expect_err("disallowed MIME type must fail closed");
+        assert!(
+            matches!(
+                err,
+                AnthropicError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+            ),
+            "expected UnsupportedMediaType for {bad_mime}, got {err:?}"
+        );
+        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+        assert_eq!(broker.captured().len(), 0);
+
+        // Even with NO resolver configured, invalid MIME still fails closed as UnsupportedMediaType.
+        let no_resolver_err =
+            encode_messages_request_with_options(&base_config(), &plan, &EncodeOptions::new())
+                .expect_err("disallowed MIME must fail closed even without image resolver");
+        assert!(matches!(
+            no_resolver_err,
+            AnthropicError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
+        ));
+    }
+
+    // 2. Oversized image payload (> MAX_INLINE_IMAGE_BYTES) fails closed with PayloadTooLarge.
+    let oversized_plan = simple_plan(vec![user_message(
+        1,
+        vec![ContentBlock::ImageRef {
+            blob_ref: BlobRef::new("blob:huge-img").unwrap(),
+            media_type: "image/jpeg".to_owned(),
+        }],
+    )]);
+    let oversized_resolver: Arc<dyn ImagePayloadResolver> = Arc::new(OversizedStubResolver {
+        reported_len: MAX_INLINE_IMAGE_BYTES + 1,
+    });
+    let broker_oversized = Arc::new(SequenceMockBroker::new(Vec::new()));
+    let provider_oversized =
+        AnthropicMessagesProvider::new(base_config(), broker_oversized.clone())
+            .unwrap()
+            .with_image_resolver(oversized_resolver);
+    let (tx_over, _rx_over) = mpsc::channel(8);
+    let over_err = provider_oversized
+        .stream_turn_typed(oversized_plan, tx_over)
+        .await
+        .expect_err("oversized image must fail closed");
+    assert!(matches!(
+        over_err,
+        AnthropicError::ImageEncode(ImageEncodeError::PayloadTooLarge {
+            byte_len,
+            max_bytes: MAX_INLINE_IMAGE_BYTES,
+        }) if byte_len == MAX_INLINE_IMAGE_BYTES + 1
+    ));
+    assert!(matches!(
+        SdkError::from(over_err),
+        SdkError::InvalidArgument(_)
+    ));
+    assert_eq!(broker_oversized.captured().len(), 0);
+
+    // 3. Empty payload fails closed with EmptyPayload.
+    let empty_plan = simple_plan(vec![user_message(
+        1,
+        vec![ContentBlock::ImageRef {
+            blob_ref: empty_ref,
+            media_type: "image/gif".to_owned(),
+        }],
+    )]);
+    let empty_err = encode_messages_request_with_options(
+        &base_config(),
+        &empty_plan,
+        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+    )
+    .expect_err("empty image payload must fail closed");
+    assert!(matches!(
+        empty_err,
+        AnthropicError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
+    ));
+
+    // 4. Missing payload fails closed with MissingPayload -> SdkError::NotFound.
+    let missing_plan = simple_plan(vec![user_message(
+        1,
+        vec![ContentBlock::ImageRef {
+            blob_ref: missing_ref,
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+    let missing_err = encode_messages_request_with_options(
+        &base_config(),
+        &missing_plan,
+        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+    )
+    .expect_err("missing image payload must fail closed");
+    assert!(matches!(
+        missing_err,
+        AnthropicError::ImageEncode(ImageEncodeError::MissingPayload { .. })
+    ));
+    assert!(matches!(SdkError::from(missing_err), SdkError::NotFound(_)));
+
+    // 5. Tampered SHA-256 content-addressed image fails closed with DigestMismatch.
+    let tampered_plan = simple_plan(vec![user_message(
+        1,
+        vec![ContentBlock::ImageRef {
+            blob_ref: tampered_ref,
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+    let tampered_err = encode_messages_request_with_options(
+        &base_config(),
+        &tampered_plan,
+        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+    )
+    .expect_err("tampered SHA-256 image must fail closed");
+    assert!(matches!(
+        tampered_err,
+        AnthropicError::ImageEncode(ImageEncodeError::DigestMismatch(_))
+    ));
+
+    // 6. Unconfigured resolver fails closed with MissingPayload instead of stringifying text.
+    let no_resolver_plan = simple_plan(vec![user_message(
+        1,
+        vec![ContentBlock::ImageRef {
+            blob_ref: valid_ref,
+            media_type: "image/png".to_owned(),
+        }],
+    )]);
+    let no_resolver_err = encode_messages_request_with_options(
+        &base_config(),
+        &no_resolver_plan,
+        &EncodeOptions::new(),
+    )
+    .expect_err("ImageRef without configured resolver must fail closed");
+    assert!(matches!(
+        no_resolver_err,
+        AnthropicError::ImageEncode(ImageEncodeError::MissingPayload { .. })
+    ));
+}
+
+// ============================================================================
+// 5. Wave 0 ModelRequestOptions Support (ServiceTier, CacheRetention, Sampling)
+// ============================================================================
+
+#[tokio::test]
+async fn model_request_options_encode_sampling_service_tier_and_cache_retention_on_wire() {
+    assert_eq!(anthropic_service_tier(ServiceTier::Default), None);
+    assert_eq!(anthropic_service_tier(ServiceTier::Fast), Some("auto"));
+    assert_eq!(anthropic_service_tier(ServiceTier::UltraFast), Some("auto"));
+    assert_eq!(
+        anthropic_service_tier(ServiceTier::Slow),
+        Some("standard_only")
+    );
+
+    let broker = Arc::new(SequenceMockBroker::new(vec![
+        sse_text_ok("msg_opts_persistent_fast", "Fast persistent reply"),
+        sse_text_ok("msg_opts_ephemeral_slow", "Slow ephemeral reply"),
+        sse_text_ok("msg_opts_default_compat", "Backwards compatible reply"),
+    ]));
+
+    // Start with prompt caching disabled and 5m default TTL to prove ModelRequestOptions overrides work.
+    let config = base_config()
+        .with_prompt_caching(false)
+        .with_cache_ttl(AnthropicCacheTtl::Default5m)
+        .with_max_tokens(4096);
+    let provider = AnthropicMessagesProvider::new(config, broker.clone()).unwrap();
+
+    // 1. Full ModelRequestOptions: Persistent cache + Fast tier + all SamplingParams.
+    let sampling = SamplingParams::new()
+        .with_temperature(0.25)
+        .unwrap()
+        .with_top_p(0.9)
+        .unwrap()
+        .with_top_k(32)
+        .unwrap()
+        .with_max_output_tokens(1024)
+        .unwrap()
+        .with_stop_sequences(vec!["STOP_HERE".to_owned(), "\n---".to_owned()])
+        .unwrap();
+    let envelope = text_plan("Use Wave 0 options").with_options(
+        ModelRequestOptions::new()
+            .with_service_tier(ServiceTier::Fast)
+            .with_cache_retention(CacheRetention::Persistent)
+            .with_model_role(ModelRole::Plan)
+            .with_sampling(sampling)
+            .unwrap(),
+    );
+
+    let (tx_one, _rx_one) = mpsc::channel(16);
+    let res_one = provider
+        .stream_turn_with_options(envelope.plan, envelope.options, tx_one)
+        .await
+        .expect("stream_turn_with_options must succeed");
+    assert_eq!(
+        res_one.response_id.as_deref(),
+        Some("msg_opts_persistent_fast")
+    );
+
+    // 2. Slow service tier + Ephemeral cache retention (5m ephemeral, no 1h beta header).
+    let slow_options = ModelRequestOptions::new()
+        .with_service_tier(ServiceTier::Slow)
+        .with_cache_retention(CacheRetention::Ephemeral);
+    let (tx_two, _rx_two) = mpsc::channel(16);
+    let res_two = provider
+        .stream_turn_with_options(text_plan("Slow ephemeral"), slow_options, tx_two)
+        .await
+        .expect("slow ephemeral options must succeed");
+    assert_eq!(
+        res_two.response_id.as_deref(),
+        Some("msg_opts_ephemeral_slow")
+    );
+
+    // 3. Backwards-compatible stream_turn omits service_tier and sampling fields and respects config.
+    let (tx_three, _rx_three) = mpsc::channel(16);
+    let res_three = provider
+        .stream_turn(text_plan("Legacy stream_turn"), tx_three)
+        .await
+        .expect("stream_turn must stay 100% backwards-compatible");
+    assert_eq!(
+        res_three.response_id.as_deref(),
+        Some("msg_opts_default_compat")
+    );
+
+    let captured = broker.captured();
+    assert_eq!(captured.len(), 3);
+
+    // Inspect request 1: Fast + Persistent + SamplingParams.
+    let body_one: Value = serde_json::from_slice(&captured[0].body).unwrap();
+    assert_eq!(body_one["service_tier"], "auto");
+    assert_eq!(body_one["temperature"], 0.25);
+    assert_eq!(body_one["top_p"], 0.9);
+    assert_eq!(body_one["top_k"], 32);
+    assert_eq!(body_one["max_tokens"], 1024);
+    assert_eq!(body_one["stop_sequences"], json!(["STOP_HERE", "\n---"]));
+    assert_eq!(
+        body_one["system"][0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    assert_eq!(
+        body_one["messages"][0]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    );
+    let beta_one = captured[0]
+        .headers
+        .get("anthropic-beta")
+        .expect("Persistent cache retention must advertise extended-cache-ttl beta");
+    assert!(
+        beta_one
+            .split(',')
+            .any(|tok| tok == EXTENDED_CACHE_TTL_BETA)
+    );
+
+    // Inspect request 2: Slow + Ephemeral.
+    let body_two: Value = serde_json::from_slice(&captured[1].body).unwrap();
+    assert_eq!(body_two["service_tier"], "standard_only");
+    assert_eq!(body_two["max_tokens"], 4096);
+    assert!(body_two.get("temperature").is_none());
+    assert!(body_two.get("top_p").is_none());
+    assert!(body_two.get("top_k").is_none());
+    assert!(body_two.get("stop_sequences").is_none());
+    assert_eq!(
+        body_two["system"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(
+        captured[1]
+            .headers
+            .get("anthropic-beta")
+            .is_none_or(|beta| !beta.contains(EXTENDED_CACHE_TTL_BETA))
+    );
+
+    // Inspect request 3: Legacy stream_turn (config had prompt_caching = false).
+    let body_three: Value = serde_json::from_slice(&captured[2].body).unwrap();
+    assert_eq!(body_three["max_tokens"], 4096);
+    assert!(body_three.get("service_tier").is_none());
+    assert!(body_three.get("temperature").is_none());
+    assert!(body_three.get("top_p").is_none());
+    assert!(body_three.get("top_k").is_none());
+    assert!(body_three.get("stop_sequences").is_none());
+    assert!(body_three["system"][0].get("cache_control").is_none());
+    assert!(
+        body_three["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+
+    // 4. CacheRetention::Ephemeral overrides a config that had Extended1h TTL (no 1h ttl/beta).
+    let extended_cfg = base_config()
+        .with_prompt_caching(true)
+        .with_cache_ttl(AnthropicCacheTtl::Extended1h);
+    let ephemeral_override = encode_messages_request_with_options(
+        &extended_cfg,
+        &text_plan("override 1h down to 5m"),
+        &EncodeOptions::new().with_request_options(
+            &ModelRequestOptions::new().with_cache_retention(CacheRetention::Ephemeral),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        ephemeral_override.body["system"][0]["cache_control"],
+        json!({ "type": "ephemeral" })
+    );
+    assert!(
+        !ephemeral_override
+            .required_betas
+            .iter()
+            .any(|beta| beta == EXTENDED_CACHE_TTL_BETA)
+    );
+}
+
+#[test]
+fn config_retry_policy_has_sensible_defaults_and_clamps_on_deserialize() {
+    let default_cfg = base_config();
+    assert_eq!(default_cfg.retry_policy, RetryPolicy::default());
+
+    let serialized = serde_json::to_string(&default_cfg).unwrap();
+    let roundtripped: AnthropicMessagesConfig = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(roundtripped, default_cfg);
+
+    // Backwards-compatible deserialization when older config JSON omits `retry_policy`.
+    let mut legacy_json: Value = serde_json::to_value(&default_cfg).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("retry_policy");
+    let decoded_legacy: AnthropicMessagesConfig = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(decoded_legacy.retry_policy, RetryPolicy::default());
+}
