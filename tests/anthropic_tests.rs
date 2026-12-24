@@ -2679,3 +2679,446 @@ async fn unknown_stop_reasons_are_reported_as_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn aborted_and_unknown_stop_reasons_suppress_tool_calls_and_replay_attachments() {
+    let cases = [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("error", ProviderFinishReason::Error),
+        ("guardrail_intervened", ProviderFinishReason::Error),
+        ("content_filtered", ProviderFinishReason::Error),
+        ("", ProviderFinishReason::Error),
+        ("future_abnormal_reason", ProviderFinishReason::Error),
+    ];
+
+    let expected_content = [
+        ContentBlock::Reasoning {
+            text: "Arrived thought".to_owned(),
+            signature: None,
+        },
+        ContentBlock::Text {
+            text: "Arrived text".to_owned(),
+        },
+    ];
+
+    for (stop_reason, expected) in cases {
+        // Non-streaming JSON with completed host tool_use, server_tool_use, signed thinking,
+        // empty signed thinking, redacted_thinking, and compaction blocks.
+        let json_body = json!({
+            "id": "msg_aborted_json",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "thinking",
+                    "thinking": "Arrived thought",
+                    "signature": "sig_should_not_be_replayed"
+                },
+                {
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": "sig_empty_thinking"
+                },
+                {
+                    "type": "redacted_thinking",
+                    "data": "opaque_redacted_bytes"
+                },
+                {
+                    "type": "compaction",
+                    "content": "Compaction summary",
+                    "signature": "sig_compaction"
+                },
+                { "type": "text", "text": "Arrived text" },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_aborted_host",
+                    "name": "read_file",
+                    "input": { "path": "a.rs" }
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_aborted_provider",
+                    "name": "web_search",
+                    "input": { "query": "oms" }
+                }
+            ],
+            "stop_reason": stop_reason,
+            "usage": { "input_tokens": 20, "output_tokens": 9 }
+        });
+        let json_store = Arc::new(InMemoryReplayPayloadStore::new());
+        let (provider, sender) = streaming_provider(
+            200,
+            Some("application/json"),
+            vec![Ok(json_body.to_string().into_bytes())],
+        );
+        drop(sender);
+        let provider = provider.with_replay_store(json_store.clone());
+        let (tx, rx) = mpsc::channel(32);
+        let json_reply = provider.stream_turn_typed(first_plan(), tx).await.unwrap();
+        let json_events = drain_events(rx).await;
+
+        assert_eq!(
+            json_reply.finish_reason, expected,
+            "json stop_reason={stop_reason:?}"
+        );
+        assert_eq!(
+            json_reply.assistant_content, expected_content,
+            "json stop_reason={stop_reason:?}"
+        );
+        assert_eq!(
+            json_reply.tool_calls,
+            [] as [ToolCallSpec; 0],
+            "json aborted turn must return zero tool calls for {stop_reason:?}"
+        );
+        assert_eq!(
+            json_reply.replay_attachments,
+            [] as [ReplayAttachment; 0],
+            "json aborted turn must return zero replay attachments for {stop_reason:?}"
+        );
+        assert!(
+            json_store.is_empty(),
+            "json aborted turn must persist zero replay payloads for {stop_reason:?}"
+        );
+        assert_eq!(json_reply.usage.input_tokens, 20);
+        assert_eq!(json_reply.usage.output_tokens, 9);
+        assert!(
+            !json_events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::ToolCallProposed(_) | ProviderEvent::ReplayAttachmentProduced(_)
+            )),
+            "json aborted turn emitted forbidden tool or replay event for {stop_reason:?}"
+        );
+        assert!(
+            json_events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::UsageUpdate(_))),
+            "json aborted turn must still emit UsageUpdate for {stop_reason:?}"
+        );
+        assert!(
+            json_events.iter().any(
+                |event| matches!(event, ProviderEvent::Completed(done) if done == &json_reply)
+            ),
+            "json Completed event mismatch for {stop_reason:?}"
+        );
+
+        // Streaming SSE with completed host tool_use, server_tool_use, and signed thinking.
+        let sse = sse_body(&[
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_aborted_sse",
+                    "usage": { "input_tokens": 20, "output_tokens": 1 }
+                }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "thinking", "thinking": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "Arrived thought" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "signature_delta", "signature": "sig_sse_aborted" }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "text", "text": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "text_delta", "text": "Arrived text" }
+            }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_sse_aborted",
+                    "name": "read_file",
+                    "input": {}
+                }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a.rs\"}" }
+            }),
+            json!({ "type": "content_block_stop", "index": 2 }),
+            json!({
+                "type": "content_block_start",
+                "index": 3,
+                "content_block": {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_sse_aborted",
+                    "name": "web_search",
+                    "input": { "query": "oms" }
+                }
+            }),
+            json!({ "type": "content_block_stop", "index": 3 }),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason },
+                "usage": { "output_tokens": 9 }
+            }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let sse_store = Arc::new(InMemoryReplayPayloadStore::new());
+        let (provider, sender) =
+            streaming_provider(200, Some("text/event-stream"), vec![Ok(sse.into_bytes())]);
+        drop(sender);
+        let provider = provider.with_replay_store(sse_store.clone());
+        let (tx, rx) = mpsc::channel(32);
+        let sse_reply = provider.stream_turn_typed(first_plan(), tx).await.unwrap();
+        let sse_events = drain_events(rx).await;
+
+        assert_eq!(
+            sse_reply.finish_reason, expected,
+            "sse stop_reason={stop_reason:?}"
+        );
+        assert_eq!(
+            sse_reply.assistant_content, expected_content,
+            "sse stop_reason={stop_reason:?}"
+        );
+        assert_eq!(
+            sse_reply.tool_calls,
+            [] as [ToolCallSpec; 0],
+            "sse aborted turn must return zero tool calls for {stop_reason:?}"
+        );
+        assert_eq!(
+            sse_reply.replay_attachments,
+            [] as [ReplayAttachment; 0],
+            "sse aborted turn must return zero replay attachments for {stop_reason:?}"
+        );
+        assert!(
+            sse_store.is_empty(),
+            "sse aborted turn must persist zero replay payloads for {stop_reason:?}"
+        );
+        assert!(
+            !sse_events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::ToolCallProposed(_) | ProviderEvent::ReplayAttachmentProduced(_)
+            )),
+            "sse aborted turn emitted forbidden tool or replay event for {stop_reason:?}"
+        );
+        assert!(
+            sse_events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Completed(done) if done == &sse_reply)),
+            "sse Completed event mismatch for {stop_reason:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn aborted_sse_turns_with_incomplete_tool_calls_preserve_arrived_text() {
+    for (stop_reason, expected) in [
+        ("cancelled", ProviderFinishReason::Cancelled),
+        ("error", ProviderFinishReason::Error),
+        ("guardrail_intervened", ProviderFinishReason::Error),
+    ] {
+        // The stream is aborted mid-tool_use (missing native id, truncated JSON args, and
+        // no content_block_stop). It must cleanly report Cancelled/Error with arrived text
+        // instead of failing validation and discarding text.
+        let sse = sse_body(&[
+            json!({ "type": "message_start", "message": { "id": "msg_aborted_incomplete" } }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "thinking", "thinking": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "Partial reasoning" }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "text", "text": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "text_delta", "text": "Partial answer before abort" }
+            }),
+            json!({ "type": "content_block_stop", "index": 1 }),
+            json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": { "type": "tool_use", "id": "", "name": "read_file", "input": {} }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 2,
+                "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"unterminated" }
+            }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": stop_reason } }),
+            json!({ "type": "message_stop" }),
+        ]);
+
+        let (result, events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(sse.into_bytes())]).await;
+        let reply = result.unwrap();
+
+        assert_eq!(reply.finish_reason, expected, "stop_reason={stop_reason:?}");
+        assert_eq!(
+            reply.assistant_content,
+            [
+                ContentBlock::Reasoning {
+                    text: "Partial reasoning".to_owned(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Partial answer before abort".to_owned(),
+                },
+            ],
+            "stop_reason={stop_reason:?}"
+        );
+        assert_eq!(reply.tool_calls, [] as [ToolCallSpec; 0]);
+        assert_eq!(reply.replay_attachments, [] as [ReplayAttachment; 0]);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            ProviderEvent::ToolCallProposed(_) | ProviderEvent::ReplayAttachmentProduced(_)
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Completed(done) if done == &reply))
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_string_sse_stop_reason_fails_closed_as_malformed_response() {
+    for (bad_stop_reason, expected_kind) in [
+        (json!(true), "boolean"),
+        (json!(42), "number"),
+        (json!({ "code": "error" }), "object"),
+        (json!(["error"]), "array"),
+    ] {
+        // Include a completed tool_use block before the malformed message_delta to verify
+        // zero ToolCallProposed / Completed events are emitted.
+        let sse = sse_body(&[
+            json!({ "type": "message_start", "message": { "id": "msg_bad_stop_sse" } }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_before_bad_stop",
+                    "name": "read_file",
+                    "input": { "path": "a.rs" }
+                }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": bad_stop_reason } }),
+            json!({ "type": "message_stop" }),
+        ]);
+
+        let (sse_result, sse_events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(sse.into_bytes())]).await;
+        match sse_result {
+            Err(AnthropicError::MalformedResponse(message)) => {
+                assert!(
+                    message.contains("stop_reason") && message.contains(expected_kind),
+                    "unexpected error message for {bad_stop_reason}: {message}"
+                );
+                assert!(message.len() < 256, "{message}");
+            }
+            other => panic!(
+                "expected MalformedResponse for SSE stop_reason={bad_stop_reason}, got {other:?}"
+            ),
+        }
+        assert!(
+            !sse_events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::ToolCallProposed(_)
+                    | ProviderEvent::ReplayAttachmentProduced(_)
+                    | ProviderEvent::Completed(_)
+            )),
+            "malformed stop_reason must not emit tool, replay, or Completed events"
+        );
+
+        // Matching non-streaming JSON parity check.
+        let json_body = json!({
+            "id": "msg_bad_stop_json",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Hello" }],
+            "stop_reason": bad_stop_reason,
+        });
+        let (json_result, _) = run_chunks(
+            200,
+            Some("application/json"),
+            vec![Ok(json_body.to_string().into_bytes())],
+        )
+        .await;
+        assert!(
+            matches!(json_result, Err(AnthropicError::MalformedResponse(_))),
+            "expected MalformedResponse for JSON stop_reason={bad_stop_reason}, got {json_result:?}"
+        );
+    }
+
+    // Non-null, non-object `delta` in `message_delta` also fails closed.
+    for (bad_delta, expected_kind) in [
+        (json!("cancelled"), "string"),
+        (json!(123), "number"),
+        (json!(false), "boolean"),
+        (json!([]), "array"),
+    ] {
+        let sse = sse_body(&[
+            json!({ "type": "message_start", "message": { "id": "msg_bad_delta_sse" } }),
+            json!({ "type": "message_delta", "delta": bad_delta }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (result, events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(sse.into_bytes())]).await;
+        match result {
+            Err(AnthropicError::MalformedResponse(message)) => {
+                assert!(
+                    message.contains("delta") && message.contains(expected_kind),
+                    "unexpected error message for delta={bad_delta}: {message}"
+                );
+            }
+            other => panic!("expected MalformedResponse for delta={bad_delta}, got {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ProviderEvent::Completed(_)))
+        );
+    }
+
+    // Control: a follow-up usage-only message_delta with `stop_reason: null` preserves an
+    // earlier string `stop_reason` instead of erroring or resetting it.
+    let sse = sse_body(&[
+        json!({ "type": "message_start", "message": { "id": "msg_null_followup" } }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "Half" }
+        }),
+        json!({ "type": "content_block_stop", "index": 0 }),
+        json!({ "type": "message_delta", "delta": { "stop_reason": "cancelled" } }),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": null },
+            "usage": { "output_tokens": 5 }
+        }),
+        json!({ "type": "message_stop" }),
+    ]);
+    let (result, _) = run_chunks(200, Some("text/event-stream"), vec![Ok(sse.into_bytes())]).await;
+    let reply = result.unwrap();
+    assert_eq!(reply.finish_reason, ProviderFinishReason::Cancelled);
+    assert_eq!(reply.usage.output_tokens, 5);
+}

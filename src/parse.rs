@@ -352,11 +352,42 @@ async fn process_sse_frame(
         "message_delta" => {
             ensure_acknowledged(acc, ctx, event_tx).await?;
             if let Some(delta) = payload.get("delta") {
-                if let Some(reason) = delta.get("stop_reason").and_then(Value::as_str) {
-                    acc.stop_reason = Some(reason.to_owned());
-                }
-                if let Some(details) = delta.get("stop_details").filter(|value| !value.is_null()) {
-                    acc.stop_details = Some(details.clone());
+                match delta {
+                    Value::Null => {}
+                    Value::Object(delta_obj) => {
+                        match delta_obj.get("stop_reason") {
+                            None | Some(Value::Null) => {}
+                            Some(Value::String(reason)) => {
+                                acc.stop_reason = Some(reason.clone());
+                            }
+                            Some(
+                                other @ (Value::Bool(_)
+                                | Value::Number(_)
+                                | Value::Array(_)
+                                | Value::Object(_)),
+                            ) => {
+                                return Err(AnthropicError::MalformedResponse(format!(
+                                    "message_delta stop_reason must be a string or null, got {}",
+                                    json_value_kind(other)
+                                )));
+                            }
+                        }
+                        if let Some(details) = delta_obj
+                            .get("stop_details")
+                            .filter(|value| !value.is_null())
+                        {
+                            acc.stop_details = Some(details.clone());
+                        }
+                    }
+                    other @ (Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::String(_)
+                    | Value::Array(_)) => {
+                        return Err(AnthropicError::MalformedResponse(format!(
+                            "message_delta delta must be an object or null, got {}",
+                            json_value_kind(other)
+                        )));
+                    }
                 }
             }
             if let Some(usage) = payload.get("usage") {
@@ -662,6 +693,52 @@ async fn finalize_turn(
     }
 
     // ------------------------------------------------------------------------
+    // Aborted / Unrecognized Stop-Reason Fail-Closed Handling:
+    // When `stop_reason` is `"cancelled"` or any unrecognized/abnormal value,
+    // preserve arrived text (and unsigned reasoning) while suppressing tool
+    // calls and replay attachments so no tool call is proposed or executed.
+    // ------------------------------------------------------------------------
+    if let Some(finish_reason) = aborted_stop_reason(acc.stop_reason.as_deref()) {
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
+        for state in acc.blocks.into_values() {
+            match state {
+                BlockState::Text { text } if !text.is_empty() => {
+                    assistant_content.push(ContentBlock::Text { text });
+                }
+                BlockState::Thinking { thinking, .. } if !thinking.is_empty() => {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text: thinking,
+                        signature: None,
+                    });
+                }
+                BlockState::Text { .. }
+                | BlockState::Thinking { .. }
+                | BlockState::RedactedThinking { .. }
+                | BlockState::ToolUse(_)
+                | BlockState::ServerToolUse { .. }
+                | BlockState::Compaction { .. }
+                | BlockState::Ignored => {}
+            }
+        }
+
+        if has_usage {
+            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        }
+
+        let result = ProviderTurnResult {
+            response_id: acc.response_id,
+            assistant_content,
+            tool_calls: Vec::new(),
+            finish_reason,
+            usage,
+            replay_attachments: Vec::new(),
+            continuation: None,
+        };
+        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
+    }
+
+    // ------------------------------------------------------------------------
     // RFC-0001 B4: Validate native `tool_use.id` correlation across the ENTIRE
     // host-owned batch BEFORE emitting ANY `ToolCallProposed` or `Completed`.
     // Never fabricate synthetic native call IDs!
@@ -933,19 +1010,54 @@ fn build_refusal_diagnostic(
     }
 }
 
+const fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Non-normal termination reasons (other than refusal/sensitive isolation) that must never
+/// propose or execute tool calls or persist replay attachments.
+fn aborted_stop_reason(stop_reason: Option<&str>) -> Option<ProviderFinishReason> {
+    match stop_reason? {
+        "end_turn"
+        | "stop_sequence"
+        | "compaction"
+        | "pause_turn"
+        | "tool_use"
+        | "max_tokens"
+        | "model_context_window_exceeded"
+        | "refusal"
+        | "sensitive" => None,
+        "cancelled" => Some(ProviderFinishReason::Cancelled),
+        // Unrecognized stop reasons fail closed so abnormal endings are never reported as Stop.
+        _ => Some(ProviderFinishReason::Error),
+    }
+}
+
 fn determine_finish_reason(
     has_host_tool_calls: bool,
     stop_reason: Option<&str>,
 ) -> ProviderFinishReason {
+    match stop_reason {
+        Some("refusal") => return ProviderFinishReason::Refusal,
+        Some("sensitive") => return ProviderFinishReason::ContentFilter,
+        _ => {}
+    }
+    if let Some(aborted) = aborted_stop_reason(stop_reason) {
+        return aborted;
+    }
     if has_host_tool_calls {
         return ProviderFinishReason::ToolCalls;
     }
     match stop_reason {
         Some("tool_use") => ProviderFinishReason::ToolCalls,
         Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
-        Some("refusal") => ProviderFinishReason::Refusal,
-        Some("sensitive") => ProviderFinishReason::ContentFilter,
-        Some("cancelled") => ProviderFinishReason::Cancelled,
         Some("end_turn" | "stop_sequence" | "compaction" | "pause_turn") | None => {
             ProviderFinishReason::Stop
         }
@@ -981,4 +1093,33 @@ async fn send_event(
         .send(event)
         .await
         .map_err(|_| AnthropicError::StreamReceiverClosed)
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::ProviderFinishReason;
+
+    use super::determine_finish_reason;
+
+    #[test]
+    fn aborted_and_refusal_stop_reasons_override_host_tool_calls() {
+        for (stop_reason, expected) in [
+            (Some("cancelled"), ProviderFinishReason::Cancelled),
+            (Some("error"), ProviderFinishReason::Error),
+            (Some("guardrail_intervened"), ProviderFinishReason::Error),
+            (Some("content_filtered"), ProviderFinishReason::Error),
+            (Some(""), ProviderFinishReason::Error),
+            (Some("refusal"), ProviderFinishReason::Refusal),
+            (Some("sensitive"), ProviderFinishReason::ContentFilter),
+            (Some("tool_use"), ProviderFinishReason::ToolCalls),
+            (Some("end_turn"), ProviderFinishReason::ToolCalls),
+            (None, ProviderFinishReason::ToolCalls),
+        ] {
+            assert_eq!(
+                determine_finish_reason(true, stop_reason),
+                expected,
+                "has_host_tool_calls=true stop_reason={stop_reason:?}"
+            );
+        }
+    }
 }
