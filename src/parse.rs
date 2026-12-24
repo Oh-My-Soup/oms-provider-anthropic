@@ -945,10 +945,12 @@ fn determine_finish_reason(
         Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
         Some("refusal") => ProviderFinishReason::Refusal,
         Some("sensitive") => ProviderFinishReason::ContentFilter,
+        Some("cancelled") => ProviderFinishReason::Cancelled,
         Some("end_turn" | "stop_sequence" | "compaction" | "pause_turn") | None => {
             ProviderFinishReason::Stop
         }
-        Some(_) => ProviderFinishReason::Stop,
+        // Unrecognized stop reasons fail closed so abnormal endings are never reported as Stop.
+        Some(_) => ProviderFinishReason::Error,
     }
 }
 

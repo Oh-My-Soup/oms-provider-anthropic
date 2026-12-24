@@ -2579,3 +2579,103 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     assert!(message.contains("must start with https://"), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
 }
+
+#[tokio::test]
+async fn unknown_stop_reasons_are_reported_as_errors() {
+    let cases = [
+        // Controls: documented benign stops and absent stop_reason stay Stop.
+        (Some("end_turn"), ProviderFinishReason::Stop),
+        (Some("stop_sequence"), ProviderFinishReason::Stop),
+        (Some("compaction"), ProviderFinishReason::Stop),
+        (Some("pause_turn"), ProviderFinishReason::Stop),
+        (None, ProviderFinishReason::Stop),
+        // Gateway cancellation maps explicitly to Cancelled.
+        (Some("cancelled"), ProviderFinishReason::Cancelled),
+        // Unrecognized or abnormal stop reasons fail closed to Error.
+        (Some("guardrail_intervened"), ProviderFinishReason::Error),
+        (Some("content_filtered"), ProviderFinishReason::Error),
+        (Some("error"), ProviderFinishReason::Error),
+        (Some(""), ProviderFinishReason::Error),
+        (Some("future_abnormal_reason"), ProviderFinishReason::Error),
+    ];
+
+    for (stop_reason, expected) in cases {
+        let stop_value = match stop_reason {
+            Some(reason) => Value::String(reason.to_owned()),
+            None => Value::Null,
+        };
+
+        // Non-streaming JSON response.
+        let json_body = json!({
+            "id": "msg_stop_json",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Partial text" }],
+            "stop_reason": stop_value,
+        });
+        let (json_res, json_events) = run_chunks(
+            200,
+            Some("application/json"),
+            vec![Ok(json_body.to_string().into_bytes())],
+        )
+        .await;
+        let json_reply = json_res.unwrap();
+        assert_eq!(
+            json_reply.finish_reason, expected,
+            "json stop_reason={stop_reason:?}"
+        );
+        assert_eq!(
+            json_reply.assistant_content,
+            [ContentBlock::Text {
+                text: "Partial text".to_owned()
+            }],
+            "json stop_reason={stop_reason:?}"
+        );
+        assert!(
+            json_events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::Completed(done) if done.finish_reason == expected
+            )),
+            "json Completed event finish_reason mismatch for {stop_reason:?}"
+        );
+
+        // Streaming SSE response.
+        let sse = sse_body(&[
+            json!({ "type": "message_start", "message": { "id": "msg_stop_sse" } }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "Partial text" }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": stop_value } }),
+            json!({ "type": "message_stop" }),
+        ]);
+        let (sse_res, sse_events) =
+            run_chunks(200, Some("text/event-stream"), vec![Ok(sse.into_bytes())]).await;
+        let sse_reply = sse_res.unwrap();
+        assert_eq!(
+            sse_reply.finish_reason, expected,
+            "sse stop_reason={stop_reason:?}"
+        );
+        assert_eq!(
+            sse_reply.assistant_content,
+            [ContentBlock::Text {
+                text: "Partial text".to_owned()
+            }],
+            "sse stop_reason={stop_reason:?}"
+        );
+        assert!(
+            sse_events.iter().any(|event| matches!(
+                event,
+                ProviderEvent::Completed(done) if done.finish_reason == expected
+            )),
+            "sse Completed event finish_reason mismatch for {stop_reason:?}"
+        );
+    }
+}
