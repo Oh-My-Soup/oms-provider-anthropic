@@ -348,43 +348,7 @@ async fn process_sse_frame(
         "message_delta" => {
             ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(delta) = payload.get("delta") {
-                match delta {
-                    Value::Null => {}
-                    Value::Object(delta_obj) => {
-                        match delta_obj.get("stop_reason") {
-                            None | Some(Value::Null) => {}
-                            Some(Value::String(reason)) => {
-                                acc.stop_reason = Some(reason.clone());
-                            }
-                            Some(
-                                other @ (Value::Bool(_)
-                                | Value::Number(_)
-                                | Value::Array(_)
-                                | Value::Object(_)),
-                            ) => {
-                                return Err(AnthropicError::MalformedResponse(format!(
-                                    "message_delta stop_reason must be a string or null, got {}",
-                                    json_value_kind(other)
-                                )));
-                            }
-                        }
-                        if let Some(details) = delta_obj
-                            .get("stop_details")
-                            .filter(|value| !value.is_null())
-                        {
-                            acc.stop_details = Some(details.clone());
-                        }
-                    }
-                    other @ (Value::Bool(_)
-                    | Value::Number(_)
-                    | Value::String(_)
-                    | Value::Array(_)) => {
-                        return Err(AnthropicError::MalformedResponse(format!(
-                            "message_delta delta must be an object or null, got {}",
-                            json_value_kind(other)
-                        )));
-                    }
-                }
+                ingest_message_delta(acc, delta)?;
             }
             if let Some(usage) = payload.get("usage") {
                 acc.usage.ingest(usage);
@@ -408,6 +372,38 @@ async fn process_sse_frame(
     }
 
     Ok(false)
+}
+
+/// Read the end of the reply from the `delta` of a `message_delta` event.
+fn ingest_message_delta(acc: &mut StreamAccumulator, delta: &Value) -> Result<(), AnthropicError> {
+    let fields = match delta {
+        Value::Null => return Ok(()),
+        Value::Object(fields) => fields,
+        other @ (Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_)) => {
+            return Err(AnthropicError::MalformedResponse(format!(
+                "message_delta delta must be an object or null, got {}",
+                json_value_kind(other)
+            )));
+        }
+    };
+
+    match fields.get("stop_reason") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(reason)) => {
+            acc.stop_reason = Some(reason.clone());
+        }
+        Some(other @ (Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_))) => {
+            return Err(AnthropicError::MalformedResponse(format!(
+                "message_delta stop_reason must be a string or null, got {}",
+                json_value_kind(other)
+            )));
+        }
+    }
+
+    if let Some(details) = fields.get("stop_details").filter(|value| !value.is_null()) {
+        acc.stop_details = Some(details.clone());
+    }
+    Ok(())
 }
 
 /// Parse a non-streaming Anthropic Messages JSON body (`application/json`), preserving
