@@ -3024,3 +3024,696 @@ fn quota_usage_payload_deduplicates_weekly_scoped_against_top_level_opus_and_son
     assert_eq!(haiku_rows.len(), 1);
     assert_eq!(haiku_rows[0].used, Some(15.0));
 }
+
+#[tokio::test]
+async fn configured_fast_and_ultrafast_tiers_prevent_oauth_slow_mode_hooks_from_hijacking_requests()
+{
+    let plan = text_plan("Keep fast service tier intact");
+
+    for fast_tier in [ServiceTier::Fast, ServiceTier::UltraFast] {
+        // Active slow hooks must NOT stamp `anthropic-usage-limit: slow` onto configured Fast/UltraFast OAuth turns.
+        let active_hooks = Arc::new(RecordingSlowModeHooks::new(true, false));
+        let active_broker = Arc::new(MockBroker::queued(vec![Ok(sse_simple_text(
+            "msg_fast_active_hook",
+            "Fast reply.",
+            BTreeMap::new(),
+        ))]));
+        let active_provider = AnthropicMessagesProvider::new(
+            oauth_config().with_service_tier(fast_tier),
+            active_broker.clone(),
+        )
+        .unwrap()
+        .with_slow_mode_hooks(active_hooks);
+
+        let (tx_active, _rx_active) = mpsc::channel(16);
+        active_provider
+            .stream_turn_with_options_typed(plan.clone(), ModelRequestOptions::new(), tx_active)
+            .await
+            .expect("configured fast tier turn should succeed");
+
+        let active_captured = active_broker.captured();
+        assert_eq!(active_captured.len(), 1);
+        let active_body: Value = serde_json::from_slice(&active_captured[0].body).unwrap();
+        assert_eq!(active_body["service_tier"], "auto");
+        assert!(
+            !active_captured[0]
+                .headers
+                .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER),
+            "configured {fast_tier:?} must not emit anthropic-usage-limit: slow when hooks are active"
+        );
+
+        // A 429 carrying a slow-mode treatment offer must NOT invoke slow hooks or retry with slow header.
+        let offer_hooks = Arc::new(RecordingSlowModeHooks::new(false, false));
+        let offer_broker = Arc::new(MockBroker::queued(vec![
+            Ok(error_response(
+                429,
+                BTreeMap::from([(
+                    "anthropic-ratelimit-unified-slow-offer".to_owned(),
+                    "treatment".to_owned(),
+                )]),
+                "rate_limit_error",
+                "Rate limited on fast tier",
+            )),
+            Ok(sse_simple_text(
+                "msg_should_not_be_reached",
+                "Unexpected slow retry.",
+                BTreeMap::new(),
+            )),
+        ]));
+        let offer_provider = AnthropicMessagesProvider::new(
+            oauth_config()
+                .with_service_tier(fast_tier)
+                .with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+            offer_broker.clone(),
+        )
+        .unwrap()
+        .with_slow_mode_hooks(offer_hooks.clone());
+
+        let (tx_offer, _rx_offer) = mpsc::channel(16);
+        let err = offer_provider
+            .stream_turn_with_options_typed(plan.clone(), ModelRequestOptions::new(), tx_offer)
+            .await
+            .expect_err("configured fast tier must not hijack 429 into slow-lane retry");
+        assert!(matches!(
+            err,
+            AnthropicError::HttpStatus { status: 429, .. }
+        ));
+        assert_eq!(offer_broker.request_count(), 1);
+        assert!(offer_hooks.failures.lock().unwrap().is_empty());
+        assert!(!offer_hooks.is_active("acct-anthropic-oauth"));
+    }
+
+    // Explicit configured `ServiceTier::Fast` overrides `config.slow_mode == Enabled`, so active
+    // slow hooks still must not stamp `anthropic-usage-limit: slow`.
+    let mixed_hooks = Arc::new(RecordingSlowModeHooks::new(true, false));
+    let mixed_broker = Arc::new(MockBroker::queued(vec![Ok(sse_simple_text(
+        "msg_fast_beats_slow_flag",
+        "Fast wins.",
+        BTreeMap::new(),
+    ))]));
+    let mixed_provider = AnthropicMessagesProvider::new(
+        oauth_config()
+            .with_service_tier(ServiceTier::Fast)
+            .with_slow_mode(true),
+        mixed_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(mixed_hooks);
+    let (tx_mixed, _rx_mixed) = mpsc::channel(16);
+    mixed_provider
+        .stream_turn_typed(plan.clone(), tx_mixed)
+        .await
+        .expect("configured Fast with slow_mode flag should succeed");
+    let mixed_captured = mixed_broker.captured();
+    assert_eq!(mixed_captured.len(), 1);
+    let mixed_body: Value = serde_json::from_slice(&mixed_captured[0].body).unwrap();
+    assert_eq!(mixed_body["service_tier"], "auto");
+    assert!(
+        !mixed_captured[0]
+            .headers
+            .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER)
+    );
+
+    // Explicit per-turn `ServiceTier::Slow` overrides configured `ServiceTier::Fast` and engages
+    // slow-mode hooks cleanly with matching `"service_tier": "standard_only"`.
+    let override_hooks = Arc::new(RecordingSlowModeHooks::new(false, false));
+    let override_broker = Arc::new(MockBroker::queued(vec![
+        Ok(error_response(
+            429,
+            BTreeMap::from([(
+                "anthropic-ratelimit-unified-slow-offer".to_owned(),
+                "treatment".to_owned(),
+            )]),
+            "rate_limit_error",
+            "Offer slow lane",
+        )),
+        Ok(sse_simple_text(
+            "msg_per_turn_slow_override",
+            "Served slow.",
+            BTreeMap::new(),
+        )),
+    ]));
+    let override_provider = AnthropicMessagesProvider::new(
+        oauth_config()
+            .with_service_tier(ServiceTier::Fast)
+            .with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        override_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(override_hooks.clone());
+    let (tx_override, _rx_override) = mpsc::channel(16);
+    let override_res = override_provider
+        .stream_turn_with_options_typed(
+            plan,
+            ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+            tx_override,
+        )
+        .await
+        .expect("explicit per-turn Slow override must engage slow hooks");
+    assert_eq!(
+        override_res.response_id.as_deref(),
+        Some("msg_per_turn_slow_override")
+    );
+    let override_captured = override_broker.captured();
+    assert_eq!(override_captured.len(), 2);
+    let body_retry: Value = serde_json::from_slice(&override_captured[1].body).unwrap();
+    assert_eq!(body_retry["service_tier"], "standard_only");
+    assert_eq!(
+        override_captured[1]
+            .headers
+            .get(ANTHROPIC_USAGE_LIMIT_HEADER)
+            .map(String::as_str),
+        Some(ANTHROPIC_SLOW_USAGE_LIMIT)
+    );
+    assert_eq!(override_hooks.failures.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn stream_markup_healer_invalidates_later_signed_blocks_after_empty_leaked_thinking_tags() {
+    let empty_tags = [
+        "<think></think>",
+        "<thinking></thinking>",
+        "<scratchpad></scratchpad>",
+        "<|channel>thought\n<channel|>",
+        "```thinking\n```",
+    ];
+
+    for empty_tag in empty_tags {
+        for (with_trailing_text, use_json_fallback) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let raw_text = if with_trailing_text {
+                format!("{empty_tag}Hello")
+            } else {
+                empty_tag.to_owned()
+            };
+            let raw_redacted_after =
+                r#"{"type":"redacted_thinking","data":"redacted_after_empty_tag_blob"}"#;
+
+            let response = if use_json_fallback {
+                let raw_json = format!(
+                    concat!(
+                        "{{\"id\":\"msg_empty_tag_json\",\"type\":\"message\",\"role\":\"assistant\",",
+                        "\"content\":[",
+                        "{{\"type\":\"thinking\",\"thinking\":\"Earlier thought.\",\"signature\":\"sig_before_empty_tag\"}},",
+                        "{{\"type\":\"text\",\"text\":{text_json}}},",
+                        "{{\"type\":\"thinking\",\"thinking\":\"Later thought.\",\"signature\":\"sig_after_empty_tag\"}},",
+                        "{redacted_after},",
+                        "{{\"type\":\"text\",\"text\":\"Trailing visible.\"}}",
+                        "],\"stop_reason\":\"end_turn\",\"usage\":{{\"input_tokens\":25,\"output_tokens\":15}}}}"
+                    ),
+                    text_json = serde_json::to_string(&raw_text).unwrap(),
+                    redacted_after = raw_redacted_after,
+                );
+                HttpBrokerResponse {
+                    status: 200,
+                    headers: BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "application/json".to_owned(),
+                    )]),
+                    body: raw_json.into_bytes(),
+                    final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+                    redirect_count: 0,
+                }
+            } else {
+                let split_at = raw_text.len() / 2;
+                let (part_a, part_b) = raw_text.split_at(split_at);
+                let frames = [
+                    json!({
+                        "type": "message_start",
+                        "message": { "id": "msg_empty_tag_sse", "usage": { "input_tokens": 25 } }
+                    })
+                    .to_string(),
+                    json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "thinking",
+                            "thinking": "Earlier thought.",
+                            "signature": "sig_before_empty_tag"
+                        }
+                    })
+                    .to_string(),
+                    json!({ "type": "content_block_stop", "index": 0 }).to_string(),
+                    json!({
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": { "type": "text", "text": "" }
+                    })
+                    .to_string(),
+                    json!({
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": { "type": "text_delta", "text": part_a }
+                    })
+                    .to_string(),
+                    json!({
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": { "type": "text_delta", "text": part_b }
+                    })
+                    .to_string(),
+                    json!({ "type": "content_block_stop", "index": 1 }).to_string(),
+                    json!({
+                        "type": "content_block_start",
+                        "index": 2,
+                        "content_block": {
+                            "type": "thinking",
+                            "thinking": "Later thought.",
+                            "signature": "sig_after_empty_tag"
+                        }
+                    })
+                    .to_string(),
+                    json!({ "type": "content_block_stop", "index": 2 }).to_string(),
+                    format!(
+                        "{{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{raw_redacted_after}}}"
+                    ),
+                    json!({ "type": "content_block_stop", "index": 3 }).to_string(),
+                    json!({
+                        "type": "content_block_start",
+                        "index": 4,
+                        "content_block": { "type": "text", "text": "Trailing visible." }
+                    })
+                    .to_string(),
+                    json!({ "type": "content_block_stop", "index": 4 }).to_string(),
+                    json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": "end_turn" },
+                        "usage": { "output_tokens": 15 }
+                    })
+                    .to_string(),
+                    json!({ "type": "message_stop" }).to_string(),
+                ];
+                let mut body = String::new();
+                for frame in &frames {
+                    body.push_str("data: ");
+                    body.push_str(frame);
+                    body.push_str("\n\n");
+                }
+                HttpBrokerResponse {
+                    status: 200,
+                    headers: BTreeMap::from([(
+                        "content-type".to_owned(),
+                        "text/event-stream".to_owned(),
+                    )]),
+                    body: body.into_bytes(),
+                    final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+                    redirect_count: 0,
+                }
+            };
+
+            let broker = Arc::new(MockBroker::queued(vec![Ok(response)]));
+            let replay_store = Arc::new(InMemoryReplayPayloadStore::new());
+            let cfg = base_config().with_stream_markup_healing(StreamHealConfig::new());
+            let provider = AnthropicMessagesProvider::new(cfg.clone(), broker)
+                .unwrap()
+                .with_replay_store(replay_store.clone());
+
+            let plan_initial = text_plan("Handle empty leaked thinking tags");
+            let (tx, _rx) = mpsc::channel(32);
+            let turn_initial = provider
+                .stream_turn(plan_initial.clone(), tx)
+                .await
+                .expect("healed turn with empty leaked tag must succeed");
+
+            if with_trailing_text {
+                assert!(
+                    turn_initial
+                        .assistant_content
+                        .contains(&ContentBlock::Text {
+                            text: "Hello".to_owned(),
+                        }),
+                    "expected visible Hello for tag={empty_tag:?} json={use_json_fallback}"
+                );
+            } else {
+                assert!(
+                    !turn_initial.assistant_content.iter().any(
+                        |block| matches!(block, ContentBlock::Text { text } if text.is_empty())
+                    ),
+                    "empty drained tag must not emit empty text block for tag={empty_tag:?}"
+                );
+            }
+
+            let signed_att = turn_initial
+                .replay_attachments
+                .iter()
+                .find(|att| att.replay_mode == ReplayMode::SignedBlock)
+                .expect("SignedBlock attachment must still preserve earlier signed thinking")
+                .clone();
+
+            let mut plan_followup = plan_initial;
+            plan_followup.turn_id = TurnId::new(2);
+            plan_followup.messages.push(CanonicalMessage {
+                entry_id: 2,
+                parent_entry_id: Some(1),
+                turn_id: TurnId::new(1),
+                role: MessageRole::Assistant,
+                content: turn_initial.assistant_content,
+                created_at_unix_ms: 1_750_000_000_002,
+                injection_receipts: Vec::new(),
+            });
+            plan_followup.messages.push(CanonicalMessage {
+                entry_id: 3,
+                parent_entry_id: Some(2),
+                turn_id: TurnId::new(2),
+                role: MessageRole::User,
+                content: vec![ContentBlock::Text {
+                    text: "Continue".to_owned(),
+                }],
+                created_at_unix_ms: 1_750_000_000_003,
+                injection_receipts: Vec::new(),
+            });
+            plan_followup.replay_attachments = vec![signed_att];
+
+            let encoded_followup = encode_messages_request_with_options(
+                &cfg,
+                &plan_followup,
+                &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
+            )
+            .expect("follow-up replay must succeed");
+
+            let wire_followup = std::str::from_utf8(&encoded_followup.body_bytes).unwrap();
+            assert!(
+                wire_followup.contains("sig_before_empty_tag"),
+                "earlier signed block before empty leaked tag must stay intact (tag={empty_tag:?}, trailing={with_trailing_text}, json={use_json_fallback})"
+            );
+            assert!(
+                !wire_followup.contains("sig_after_empty_tag"),
+                "later signed thinking block after drained empty leaked tag must be omitted (tag={empty_tag:?}, trailing={with_trailing_text}, json={use_json_fallback})"
+            );
+            assert!(
+                !wire_followup.contains("redacted_after_empty_tag_blob"),
+                "later redacted_thinking block after drained empty leaked tag must be omitted (tag={empty_tag:?}, trailing={with_trailing_text}, json={use_json_fallback})"
+            );
+
+            let replayed_blocks = encoded_followup.body["messages"][1]["content"]
+                .as_array()
+                .unwrap();
+            assert_eq!(replayed_blocks[0]["type"], "thinking");
+            assert_eq!(replayed_blocks[0]["signature"], "sig_before_empty_tag");
+            if with_trailing_text {
+                assert_eq!(replayed_blocks.len(), 3);
+                assert_eq!(replayed_blocks[1]["text"], "Hello");
+                assert_eq!(replayed_blocks[2]["text"], "Trailing visible.");
+            } else {
+                assert_eq!(replayed_blocks.len(), 2);
+                assert_eq!(replayed_blocks[1]["text"], "Trailing visible.");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stream_parser_flushes_active_text_block_before_non_text_block_when_block_stop_is_omitted()
+{
+    let cfg = base_config().with_stream_markup_healing(StreamHealConfig::new());
+
+    // Held-back trailing '<' in a text block must flush in order before a subsequent thinking block
+    // starts even when the upstream omits `content_block_stop`, keeping later signed thinking valid.
+    let held_back_frames = vec![
+        json!({
+            "type": "message_start",
+            "message": { "id": "msg_missing_stop_clean", "usage": { "input_tokens": 15 } }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": "Compare a <" }
+        }),
+        // Upstream omits content_block_stop for index 0 and immediately starts a thinking block.
+        json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "thinking",
+                "thinking": "Verify inequality.",
+                "signature": "sig_after_clean_unstopped"
+            }
+        }),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 12 }
+        }),
+        json!({ "type": "message_stop" }),
+    ];
+
+    let clean_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let clean_provider = AnthropicMessagesProvider::new(
+        cfg.clone(),
+        Arc::new(MockBroker::queued(vec![Ok(sse_response(
+            &held_back_frames,
+            BTreeMap::new(),
+        ))])),
+    )
+    .unwrap()
+    .with_replay_store(clean_store.clone());
+
+    let plan_clean = text_plan("Handle missing block stop with held-back angle bracket");
+    let (tx_clean, rx_clean) = mpsc::channel(32);
+    let clean_turn = clean_provider
+        .stream_turn(plan_clean.clone(), tx_clean)
+        .await
+        .expect("missing block stop with held-back '<' should parse cleanly");
+    let clean_events = drain_events(rx_clean).await;
+
+    let last_text_pos = clean_events
+        .iter()
+        .rposition(|ev| matches!(ev, ProviderEvent::TextDelta { .. }))
+        .expect("expected TextDelta events");
+    let first_reasoning_pos = clean_events
+        .iter()
+        .position(|ev| matches!(ev, ProviderEvent::ReasoningDelta { .. }))
+        .expect("expected ReasoningDelta event");
+    assert!(
+        last_text_pos < first_reasoning_pos,
+        "held-back text delta must flush before the subsequent thinking block emits reasoning"
+    );
+    assert!(clean_turn.assistant_content.contains(&ContentBlock::Text {
+        text: "Compare a <".to_owned(),
+    }));
+
+    let clean_signed_att = clean_turn
+        .replay_attachments
+        .iter()
+        .find(|att| att.replay_mode == ReplayMode::SignedBlock)
+        .unwrap()
+        .clone();
+    let mut plan_clean_next = plan_clean;
+    plan_clean_next.turn_id = TurnId::new(2);
+    plan_clean_next.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: clean_turn.assistant_content,
+        created_at_unix_ms: 1_750_000_000_002,
+        injection_receipts: Vec::new(),
+    });
+    plan_clean_next.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "Next".to_owned(),
+        }],
+        created_at_unix_ms: 1_750_000_000_003,
+        injection_receipts: Vec::new(),
+    });
+    plan_clean_next.replay_attachments = vec![clean_signed_att];
+    let encoded_clean_next = encode_messages_request_with_options(
+        &cfg,
+        &plan_clean_next,
+        &EncodeOptions::new().with_replay_store(clean_store.as_ref()),
+    )
+    .unwrap();
+    assert!(
+        std::str::from_utf8(&encoded_clean_next.body_bytes)
+            .unwrap()
+            .contains("sig_after_clean_unstopped"),
+        "unmodified text block flushed across missing block stop must keep later signed block valid"
+    );
+
+    // An unclosed `<think>` tag in a text block without `content_block_stop` must flush and reset
+    // the healer before the next non-text block starts so subsequent text blocks are not swallowed
+    // and later signed blocks are omitted from replay.
+    let unclosed_frames = vec![
+        json!({
+            "type": "message_start",
+            "message": { "id": "msg_missing_stop_unclosed", "usage": { "input_tokens": 15 } }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "text", "text": "" }
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": { "type": "text_delta", "text": "<think>" }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": {
+                "type": "thinking",
+                "thinking": "Later signed reasoning.",
+                "signature": "sig_after_unclosed_unstopped"
+            }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": { "type": "text", "text": "Visible after reset." }
+        }),
+        json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "usage": { "output_tokens": 12 }
+        }),
+        json!({ "type": "message_stop" }),
+    ];
+
+    let unclosed_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let unclosed_provider = AnthropicMessagesProvider::new(
+        cfg.clone(),
+        Arc::new(MockBroker::queued(vec![Ok(sse_response(
+            &unclosed_frames,
+            BTreeMap::new(),
+        ))])),
+    )
+    .unwrap()
+    .with_replay_store(unclosed_store.clone());
+
+    let plan_unclosed = text_plan("Reset healer when non-text block follows unclosed tag");
+    let (tx_unclosed, _rx_unclosed) = mpsc::channel(32);
+    let unclosed_turn = unclosed_provider
+        .stream_turn(plan_unclosed.clone(), tx_unclosed)
+        .await
+        .expect("unclosed tag followed by non-text block should parse cleanly");
+    assert!(
+        unclosed_turn
+            .assistant_content
+            .contains(&ContentBlock::Text {
+                text: "Visible after reset.".to_owned(),
+            }),
+        "flushing healer on non-text block start must prevent swallowing later text blocks"
+    );
+
+    let unclosed_signed_att = unclosed_turn
+        .replay_attachments
+        .iter()
+        .find(|att| att.replay_mode == ReplayMode::SignedBlock)
+        .unwrap()
+        .clone();
+    let mut plan_unclosed_next = plan_unclosed;
+    plan_unclosed_next.turn_id = TurnId::new(2);
+    plan_unclosed_next.messages.push(CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: unclosed_turn.assistant_content,
+        created_at_unix_ms: 1_750_000_000_002,
+        injection_receipts: Vec::new(),
+    });
+    plan_unclosed_next.messages.push(CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(2),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: "Next".to_owned(),
+        }],
+        created_at_unix_ms: 1_750_000_000_003,
+        injection_receipts: Vec::new(),
+    });
+    plan_unclosed_next.replay_attachments = vec![unclosed_signed_att];
+    let encoded_unclosed_next = encode_messages_request_with_options(
+        &cfg,
+        &plan_unclosed_next,
+        &EncodeOptions::new().with_replay_store(unclosed_store.as_ref()),
+    )
+    .unwrap();
+    assert!(
+        !std::str::from_utf8(&encoded_unclosed_next.body_bytes)
+            .unwrap()
+            .contains("sig_after_unclosed_unstopped"),
+        "later signed block after drained unclosed tag must be omitted from replay"
+    );
+}
+
+#[test]
+fn quota_parsers_fail_closed_on_malformed_signed_rfc3339_reset_timestamps() {
+    let now_ms = 1_760_000_000_000u64;
+
+    for malformed in [
+        "2024-02-29T12:30:45+-1:-5",
+        "2024-+2-+9T+1:+2:+3Z",
+        "+202-02-29T12:30:45Z",
+        "+1780405800",
+    ] {
+        let headers = BTreeMap::from([
+            (
+                "anthropic-ratelimit-requests-limit".to_owned(),
+                "100".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-requests-remaining".to_owned(),
+                "80".to_owned(),
+            ),
+            (
+                "anthropic-ratelimit-requests-reset".to_owned(),
+                malformed.to_owned(),
+            ),
+        ]);
+        let header_snap = AnthropicQuotaFetcher::parse_rate_limit_headers(&headers, now_ms)
+            .expect("valid request counts must still produce snapshot");
+        let req_limit = header_snap.limit_by_id("anthropic:requests").unwrap();
+        assert_eq!(
+            req_limit
+                .window
+                .as_ref()
+                .and_then(|win| win.resets_at_unix_ms),
+            None,
+            "header reset timestamp must fail closed for {malformed}"
+        );
+
+        let usage_payload = json!({
+            "seven_day": { "utilization": 30.0, "resets_at": malformed }
+        })
+        .to_string();
+        let usage_snap =
+            AnthropicQuotaFetcher::parse_usage_payload(usage_payload.as_bytes(), now_ms, None)
+                .unwrap()
+                .expect("valid utilization must still produce snapshot");
+        let weekly = usage_snap.limit_by_id("anthropic:7d").unwrap();
+        assert_eq!(
+            weekly.window.as_ref().and_then(|win| win.resets_at_unix_ms),
+            None,
+            "usage payload resets_at must fail closed for {malformed}"
+        );
+    }
+
+    let valid_payload = json!({
+        "seven_day": { "utilization": 30.0, "resets_at": "2024-02-29T07:00:45-05:30" }
+    })
+    .to_string();
+    let valid_snap =
+        AnthropicQuotaFetcher::parse_usage_payload(valid_payload.as_bytes(), now_ms, None)
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        valid_snap
+            .limit_by_id("anthropic:7d")
+            .and_then(|lim| lim.window.as_ref())
+            .and_then(|win| win.resets_at_unix_ms),
+        Some(1_709_209_845_000)
+    );
+}
