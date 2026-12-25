@@ -34,10 +34,12 @@ use oms_provider_anthropic::{
     CACHE_KEEPALIVE_HEADER, COMPACTION_BETA, CacheKeepaliveConfig,
     DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, EXTENDED_CONTEXT_1M_BETA, EncodeOptions, EpochSnapshot,
     FixedClock, InMemoryReplayPayloadStore, KeepaliveStopReason, KeepaliveTickOutcome,
-    LEGACY_COMPACTION_BETA, MAX_COMPACTION_INSTRUCTIONS_BYTES, MAX_SLOW_MODE_CAPACITY_ATTEMPTS,
-    MAX_SLOW_MODE_WAIT_MS, OAUTH_AUTH_BETA, PROVIDER_MODULE_ID, QuotaSource, QuotaStatus,
-    QuotaUnit, RetryPolicy, StreamHealConfig, ThinkingLoopAction, ThinkingLoopConfig,
-    ThinkingLoopKind, encode_messages_request_with_options, parse_anthropic_slow_mode_headers,
+    LEGACY_COMPACTION_BETA, LogicalCallIdAllocator, MAX_COMPACTION_INSTRUCTIONS_BYTES,
+    MAX_SLOW_MODE_CAPACITY_ATTEMPTS, MAX_SLOW_MODE_WAIT_MS, OAUTH_AUTH_BETA, PROVIDER_MODULE_ID,
+    ParseContext, QuotaSource, QuotaStatus, QuotaUnit, RetryPolicy, StreamHealConfig,
+    ThinkingLoopAction, ThinkingLoopConfig, ThinkingLoopKind, cache_touch_endpoint_url,
+    encode_messages_request_with_options, parse_anthropic_slow_mode_headers,
+    parse_messages_body_with_filters, parse_messages_stream_with_filters, usage_endpoint_url,
 };
 use oms_sdk::{
     CancelSignal, Clock, HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError,
@@ -745,7 +747,7 @@ async fn slow_mode_and_extended_context_headers_are_opt_in_and_wire_encoded() {
             .any(|beta| beta == EXTENDED_CONTEXT_1M_BETA)
     );
 
-    // 5. Legacy config JSON without Wave 2 fields deserializes cleanly to safe defaults.
+    // 5. Legacy config JSON without optional extension fields deserializes cleanly to safe defaults.
     let mut legacy_json = serde_json::to_value(base_config()).unwrap();
     let obj = legacy_json.as_object_mut().unwrap();
     for field in [
@@ -3716,4 +3718,613 @@ fn quota_parsers_fail_closed_on_malformed_signed_rfc3339_reset_timestamps() {
             .and_then(|win| win.resets_at_unix_ms),
         Some(1_709_209_845_000)
     );
+}
+
+#[tokio::test]
+async fn json_refusal_and_sensitive_responses_isolate_without_leaking_deltas_or_loop_aborts() {
+    let repeating_phrase = "Let me reconsider the exact same step again. ";
+    let loop_cfg = ThinkingLoopConfig::new()
+        .with_exact_check_stride_bytes(32)
+        .with_short_cycle_thresholds(60, 4, 160);
+    let filter_cfg = AnthropicStreamFilterConfig::enabled()
+        .with_thinking_loop(loop_cfg)
+        .with_thinking_loop_action(ThinkingLoopAction::Abort);
+
+    let parse_ctx = ParseContext {
+        turn_id: TurnId::new(1),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"refusal-json-ctx"),
+        compatibility_key: base_config().compatibility_key(),
+        now_unix_ms: 1_760_000_000_000,
+    };
+
+    // Control: the exact same cyclic thinking payload under `end_turn` triggers ThinkingLoopDetected.
+    let control_body = json!({
+        "id": "msg_control_loop",
+        "type": "message",
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "content": [
+            { "type": "thinking", "thinking": repeating_phrase.repeat(8) },
+            { "type": "text", "text": "Normal reply" }
+        ],
+        "usage": { "input_tokens": 20, "output_tokens": 40 }
+    })
+    .to_string();
+    let (ctrl_tx, _ctrl_rx) = mpsc::channel(32);
+    let ctrl_err = parse_messages_body_with_filters(
+        control_body.as_bytes(),
+        &parse_ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        filter_cfg,
+        &ctrl_tx,
+    )
+    .await
+    .expect_err("normal turn with cyclic thinking must still abort with ThinkingLoopDetected");
+    assert!(matches!(
+        ctrl_err,
+        AnthropicError::ThinkingLoopDetected {
+            kind: ThinkingLoopKind::ExactCycle,
+            ..
+        }
+    ));
+
+    for (stop_reason, expected_finish) in [
+        ("refusal", ProviderFinishReason::Refusal),
+        ("sensitive", ProviderFinishReason::ContentFilter),
+    ] {
+        let body = json!({
+            "id": format!("msg_{stop_reason}_json"),
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": stop_reason,
+            "content": [
+                { "type": "text", "text": "unsafe refusal" },
+                { "type": "thinking", "thinking": repeating_phrase.repeat(8) },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_refused_json",
+                    "name": "read_file",
+                    "input": { "path": "/etc/shadow" }
+                }
+            ],
+            "usage": { "input_tokens": 30, "output_tokens": 15 }
+        })
+        .to_string();
+
+        // Direct parser entry point.
+        let (tx, mut rx) = mpsc::channel(32);
+        let (result, _report) = parse_messages_body_with_filters(
+            body.as_bytes(),
+            &parse_ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            filter_cfg,
+            &tx,
+        )
+        .await
+        .expect(
+            "refusal/sensitive JSON response must isolate instead of aborting on thinking loop",
+        );
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+
+        assert_eq!(result.finish_reason, expected_finish);
+        assert!(
+            result.assistant_content.is_empty(),
+            "refusal/sensitive must not retain assistant_content: {:?}",
+            result.assistant_content
+        );
+        assert!(
+            result.tool_calls.is_empty(),
+            "refusal/sensitive must not retain tool_calls: {:?}",
+            result.tool_calls
+        );
+        assert!(
+            result.replay_attachments.is_empty(),
+            "refusal/sensitive must not retain replay_attachments: {:?}",
+            result.replay_attachments
+        );
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+                    | ProviderEvent::ToolCallProposed(_)
+                    | ProviderEvent::ReplayAttachmentProduced(_)
+            )),
+            "refusal/sensitive JSON must never emit deltas or tool proposals: {events:?}"
+        );
+        let diag = events.iter().find_map(|ev| match ev {
+            ProviderEvent::RefusalDiagnostic {
+                message,
+                provider_code,
+            } => Some((message.as_str(), provider_code.as_deref())),
+            _ => None,
+        });
+        assert_eq!(diag, Some(("Refusal: unsafe refusal", Some(stop_reason))));
+
+        // Full provider path with non-streaming JSON response and stream filters enabled.
+        let broker = Arc::new(MockBroker::queued(vec![Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: body.into_bytes(),
+            final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+            redirect_count: 0,
+        })]));
+        let provider = AnthropicMessagesProvider::new(
+            base_config()
+                .with_stream(false)
+                .with_stream_filters(filter_cfg),
+            broker,
+        )
+        .unwrap();
+        let (prov_tx, mut prov_rx) = mpsc::channel(32);
+        let prov_res = provider
+            .stream_turn_typed(text_plan("Trigger JSON refusal isolation"), prov_tx)
+            .await
+            .expect("provider JSON refusal/sensitive turn must isolate cleanly");
+        let mut prov_events = Vec::new();
+        while let Some(ev) = prov_rx.recv().await {
+            prov_events.push(ev);
+        }
+        assert_eq!(prov_res.finish_reason, expected_finish);
+        assert!(
+            prov_res.assistant_content.is_empty(),
+            "provider JSON refusal/sensitive must not retain assistant_content: {:?}",
+            prov_res.assistant_content
+        );
+        assert!(
+            !prov_events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+            )),
+            "provider JSON refusal/sensitive must emit zero deltas: {prov_events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_refusal_and_sensitive_skip_healer_flush_and_loop_abort_after_stop_reason() {
+    let loop_cfg = ThinkingLoopConfig::new()
+        .with_exact_check_stride_bytes(16)
+        .with_short_cycle_thresholds(40, 4, 120);
+    let filter_cfg = AnthropicStreamFilterConfig::enabled()
+        .with_thinking_loop(loop_cfg)
+        .with_thinking_loop_action(ThinkingLoopAction::Abort)
+        .with_markup_healer(StreamHealConfig::new());
+
+    let parse_ctx = ParseContext {
+        turn_id: TurnId::new(2),
+        covered_entries: vec![1],
+        base_projection_digest: ContentDigest::sha256_of(b"refusal-sse-ctx"),
+        compatibility_key: base_config().compatibility_key(),
+        now_unix_ms: 1_760_000_000_000,
+    };
+
+    // Each unit is 37 bytes ending with `<`. Inside `<think>`, StreamMarkupHealer holds back
+    // the trailing `<` until flush; pushing 4 units leaves only 3 complete repeats pushed
+    // pre-flush, so flush completes the 4th repeat (148 >= 120 bytes) and trips ExactCycle.
+    let cycle_unit = "Repeat this exact thought segment 01<";
+    let held_cycle_text = format!("<think>{}", cycle_unit.repeat(4));
+
+    let make_held_cycle_sse = |stop_reason: &str, include_block_stop_after_delta: bool| {
+        let mut frames = vec![
+            json!({
+                "type": "message_start",
+                "message": { "id": format!("msg_sse_{stop_reason}"), "usage": { "input_tokens": 15 } }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": held_cycle_text }
+            }),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason },
+                "usage": { "output_tokens": 25 }
+            }),
+        ];
+        if include_block_stop_after_delta {
+            frames.push(json!({ "type": "content_block_stop", "index": 0 }));
+        }
+        frames.push(json!({ "type": "message_stop" }));
+        sse_response(&frames, BTreeMap::new()).body
+    };
+
+    // Control: when `stop_reason == "end_turn"`, flushing the held-back `<` trips ThinkingLoopDetected.
+    let (ctrl_tx, _ctrl_rx) = mpsc::channel(64);
+    let ctrl_err = parse_messages_stream_with_filters(
+        &make_held_cycle_sse("end_turn", false),
+        &parse_ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        filter_cfg,
+        &ctrl_tx,
+    )
+    .await
+    .expect_err("control end_turn stream must trip ThinkingLoopDetected on healer flush");
+    assert!(matches!(
+        ctrl_err,
+        AnthropicError::ThinkingLoopDetected {
+            kind: ThinkingLoopKind::ExactCycle,
+            ..
+        }
+    ));
+
+    // When `message_delta` sets refusal/sensitive, neither post-delta `content_block_stop` nor
+    // `MessagesStreamParser::finish` flushes held-back healer bytes or aborts on ThinkingLoop.
+    for (stop_reason, expected_finish) in [
+        ("refusal", ProviderFinishReason::Refusal),
+        ("sensitive", ProviderFinishReason::ContentFilter),
+    ] {
+        for include_block_stop in [false, true] {
+            let (tx, mut rx) = mpsc::channel(64);
+            let (result, _report) = parse_messages_stream_with_filters(
+                &make_held_cycle_sse(stop_reason, include_block_stop),
+                &parse_ctx,
+                &LogicalCallIdAllocator::default(),
+                None,
+                filter_cfg,
+                &tx,
+            )
+            .await
+            .expect(
+                "refusal/sensitive SSE must not be overridden by flush-time ThinkingLoopDetected",
+            );
+            drop(tx);
+            let mut events = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                events.push(ev);
+            }
+            assert_eq!(result.finish_reason, expected_finish);
+            assert!(
+                result.assistant_content.is_empty(),
+                "SSE refusal/sensitive must not retain assistant_content: {:?}",
+                result.assistant_content
+            );
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::RefusalDiagnostic {
+                    provider_code: Some(code),
+                    ..
+                } if code == stop_reason
+            )));
+            assert!(
+                !events.iter().any(|ev| matches!(
+                    ev,
+                    ProviderEvent::ReasoningDelta { delta } if delta == "<"
+                )),
+                "held-back healer bytes must not flush onto sink after refusal/sensitive: {events:?}"
+            );
+        }
+
+        // Held-back `<th` prefix with zero prior deltas must emit zero TextDelta/ReasoningDelta
+        // on finish and ignore any post-`message_delta` blocks or deltas.
+        let held_prefix_frames = vec![
+            json!({
+                "type": "message_start",
+                "message": { "id": format!("msg_prefix_{stop_reason}"), "usage": { "input_tokens": 10 } }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "<th" }
+            }),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": stop_reason },
+                "usage": { "output_tokens": 5 }
+            }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": { "type": "thinking", "thinking": cycle_unit.repeat(8) }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": { "type": "thinking_delta", "thinking": cycle_unit.repeat(8) }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 2,
+                "content_block": { "type": "text", "text": "Refusal prose after delta" }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 3,
+                "content_block": { "type": "tool_use", "id": "toolu_post_refusal", "name": "read_file" }
+            }),
+            json!({
+                "type": "content_block_delta",
+                "index": 3,
+                "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"x\"}" }
+            }),
+            json!({ "type": "message_stop" }),
+        ];
+
+        let sse_body = sse_response(&held_prefix_frames, BTreeMap::new()).body;
+        let (tx, mut rx) = mpsc::channel(64);
+        let (result, _report) = parse_messages_stream_with_filters(
+            &sse_body,
+            &parse_ctx,
+            &LogicalCallIdAllocator::default(),
+            None,
+            filter_cfg,
+            &tx,
+        )
+        .await
+        .expect("held-back prefix and post-delta refusal blocks must isolate cleanly");
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+
+        assert_eq!(result.finish_reason, expected_finish);
+        assert!(
+            result.assistant_content.is_empty(),
+            "held-back SSE refusal/sensitive must not retain assistant_content: {:?}",
+            result.assistant_content
+        );
+        assert!(
+            result.tool_calls.is_empty(),
+            "held-back SSE refusal/sensitive must not retain tool_calls: {:?}",
+            result.tool_calls
+        );
+        assert!(
+            !events.iter().any(|ev| matches!(
+                ev,
+                ProviderEvent::TextDelta { .. }
+                    | ProviderEvent::ReasoningDelta { .. }
+                    | ProviderEvent::ToolCallArgumentsDelta { .. }
+                    | ProviderEvent::ToolCallProposed(_)
+            )),
+            "held-back healer bytes and post-refusal blocks must emit zero deltas: {events:?}"
+        );
+        let diag = events.iter().find_map(|ev| match ev {
+            ProviderEvent::RefusalDiagnostic {
+                message,
+                provider_code,
+            } => Some((message.as_str(), provider_code.as_deref())),
+            _ => None,
+        });
+        assert_eq!(
+            diag,
+            Some(("Refusal: Refusal prose after delta", Some(stop_reason)))
+        );
+    }
+
+    // Early refusal declared in `message_start` isolates all subsequent blocks and deltas.
+    let early_refusal_frames = vec![
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_early_refusal",
+                "stop_reason": "refusal",
+                "usage": { "input_tokens": 12 }
+            }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": { "type": "thinking", "thinking": cycle_unit.repeat(8) }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": { "type": "text", "text": "Early refusal diagnostic" }
+        }),
+        json!({ "type": "message_stop" }),
+    ];
+    let early_sse = sse_response(&early_refusal_frames, BTreeMap::new()).body;
+    let (early_tx, mut early_rx) = mpsc::channel(32);
+    let (early_res, _early_report) = parse_messages_stream_with_filters(
+        &early_sse,
+        &parse_ctx,
+        &LogicalCallIdAllocator::default(),
+        None,
+        filter_cfg,
+        &early_tx,
+    )
+    .await
+    .expect("message_start refusal must isolate all subsequent blocks");
+    drop(early_tx);
+    let mut early_events = Vec::new();
+    while let Some(ev) = early_rx.recv().await {
+        early_events.push(ev);
+    }
+    assert_eq!(early_res.finish_reason, ProviderFinishReason::Refusal);
+    assert!(
+        early_res.assistant_content.is_empty(),
+        "early refusal must not retain assistant_content: {:?}",
+        early_res.assistant_content
+    );
+    assert!(
+        !early_events.iter().any(|ev| matches!(
+            ev,
+            ProviderEvent::TextDelta { .. }
+                | ProviderEvent::ReasoningDelta { .. }
+                | ProviderEvent::ToolCallArgumentsDelta { .. }
+        )),
+        "early refusal must emit zero deltas: {early_events:?}"
+    );
+}
+
+#[test]
+fn endpoint_url_validation_rejects_userinfo_controls_traversal_fragments_and_hostless_urls() {
+    let invalid_urls = [
+        "",
+        "   ",
+        "ftp://api.anthropic.com/v1/messages",
+        "file:///etc/passwd",
+        "https:api.anthropic.com/v1/messages",
+        "http:/api.anthropic.com/v1/messages",
+        "https://",
+        "http://",
+        "https:///v1/messages",
+        "https://?api-version=2025-04-01",
+        "https://:443/v1/messages",
+        "https://api.anthropic.com:/v1/messages",
+        "https://api.anthropic.com:0/v1/messages",
+        "https://api.anthropic.com:99999/v1/messages",
+        "https://[::1/v1/messages",
+        "https://../v1/messages",
+        "https://user:topsecret@api.anthropic.com/v1/messages",
+        "https://topsecret@api.anthropic.com/v1/messages",
+        "https://@api.anthropic.com/v1/messages",
+        "https://api.anthropic.com/v1/messages\r\n",
+        "https://api.anthropic.com/v1/\tmessages",
+        "https://api.anthropic.com/v1/\0messages",
+        "https://api.anthropic.com/v1/\x7fmessages",
+        "https://api.anthropic.com/v1/ messages",
+        " https://api.anthropic.com/v1/messages",
+        "https://api.anthropic.com/v1/messages#frag_topsecret",
+        "https://api.anthropic.com/v1/messages/../admin",
+        "https://api.anthropic.com/v1/messages/..",
+        "https://api.anthropic.com/v1/./messages",
+        "https://api.anthropic.com/v1/%2e%2e/admin",
+        "https://api.anthropic.com/v1/%2E%2E/admin",
+        "https://api.anthropic.com/v1/messages%2fadmin",
+        "https://api.anthropic.com/v1/messages%5cadmin",
+        "https://api.anthropic.com/v1\\messages",
+        "https://api.anthropic.com/v1/messages/../admin\r\n/x",
+        "https://api.anthropic.com/v1/messages?a=%0d%0a",
+    ];
+
+    let noop_broker = Arc::new(MockBroker::queued(Vec::new()));
+
+    for bad_url in invalid_urls {
+        let mut cfg = base_config();
+        cfg.endpoint_url = bad_url.to_owned();
+        let cfg_err = cfg
+            .validate()
+            .expect_err(&format!("config.validate must reject {bad_url:?}"));
+        assert!(matches!(cfg_err, AnthropicError::InvalidConfig(_)));
+        assert!(
+            !cfg_err.to_string().contains("topsecret"),
+            "config error must not leak embedded credential: {cfg_err}"
+        );
+
+        let compact_opts = AnthropicCompactionOptions::new().with_endpoint_override(bad_url);
+        let compact_err = compact_opts
+            .validate()
+            .expect_err(&format!("compaction.validate must reject {bad_url:?}"));
+        assert!(matches!(compact_err, AnthropicError::InvalidConfig(_)));
+        assert!(!compact_err.to_string().contains("topsecret"));
+
+        let quota_fetcher = AnthropicQuotaFetcher::new(base_config(), noop_broker.clone()).unwrap();
+        let quota_err = quota_fetcher
+            .with_usage_endpoint(bad_url)
+            .expect_err(&format!("with_usage_endpoint must reject {bad_url:?}"));
+        assert!(matches!(quota_err, AnthropicError::InvalidConfig(_)));
+        assert!(!quota_err.to_string().contains("topsecret"));
+
+        let usage_err = usage_endpoint_url(bad_url)
+            .expect_err(&format!("usage_endpoint_url must reject {bad_url:?}"));
+        assert!(matches!(usage_err, AnthropicError::InvalidConfig(_)));
+        assert!(!usage_err.to_string().contains("topsecret"));
+
+        let touch_err = cache_touch_endpoint_url(bad_url)
+            .expect_err(&format!("cache_touch_endpoint_url must reject {bad_url:?}"));
+        assert!(matches!(touch_err, AnthropicError::InvalidConfig(_)));
+        assert!(!touch_err.to_string().contains("topsecret"));
+    }
+
+    // Valid endpoints including query strings, custom ports, and IPv6 literals are accepted.
+    for valid_url in [
+        "https://api.anthropic.com/v1/messages",
+        "https://proxy.example:8443/anthropic/v1/messages?api-version=2025-04-01",
+        "http://127.0.0.1:8080/v1/messages",
+        "http://[::1]:8080/v1/messages",
+    ] {
+        let mut cfg = base_config();
+        cfg.endpoint_url = valid_url.to_owned();
+        cfg.validate()
+            .unwrap_or_else(|err| panic!("config.validate should accept {valid_url}: {err}"));
+
+        AnthropicCompactionOptions::new()
+            .with_endpoint_override(valid_url)
+            .validate()
+            .unwrap_or_else(|err| panic!("compaction.validate should accept {valid_url}: {err}"));
+
+        let quota_fetcher = AnthropicQuotaFetcher::new(base_config(), noop_broker.clone())
+            .unwrap()
+            .with_usage_endpoint(valid_url)
+            .unwrap_or_else(|err| panic!("with_usage_endpoint should accept {valid_url}: {err}"));
+        assert_eq!(quota_fetcher.usage_endpoint(), valid_url);
+    }
+
+    // Hostnames matching path segments never corrupt the URL origin during route derivation.
+    assert_eq!(
+        usage_endpoint_url("https://v1").unwrap(),
+        "https://v1/api/oauth/usage"
+    );
+    assert_eq!(
+        cache_touch_endpoint_url("https://messages").unwrap(),
+        "https://messages/v1/messages/cache_touch"
+    );
+}
+
+#[test]
+fn compatibility_key_strips_embedded_userinfo_before_config_validation() {
+    for (raw_endpoint, expected_endpoint) in [
+        (
+            "https://api.anthropic.com/v1/messages",
+            "https://api.anthropic.com/v1/messages",
+        ),
+        (
+            "https://user:topsecret@api.anthropic.com/v1/messages",
+            "https://api.anthropic.com/v1/messages",
+        ),
+        (
+            "https://sk-ant-raw-token@api.anthropic.com/v1/messages#frag_secret",
+            "https://api.anthropic.com/v1/messages",
+        ),
+        (
+            "https://user:p@ss@api.anthropic.com:8443/v1/messages?api-version=2025-04-01",
+            "https://api.anthropic.com:8443/v1/messages?api-version=2025-04-01",
+        ),
+        (
+            "user:hunter2@llm.example.com/v1/messages",
+            "llm.example.com/v1/messages",
+        ),
+        (
+            "https:user:topsecret@api.anthropic.com/v1/messages",
+            "https:api.anthropic.com/v1/messages",
+        ),
+    ] {
+        let mut cfg = base_config();
+        cfg.endpoint_url = raw_endpoint.to_owned();
+
+        let key = cfg.compatibility_key();
+        let model_key = cfg.compatibility_key_for_model("claude-sonnet-4-5-20250929");
+        for derived in [&key, &model_key] {
+            assert_eq!(derived.endpoint, expected_endpoint);
+            assert!(!derived.endpoint.contains("topsecret"));
+            assert!(!derived.endpoint.contains("sk-ant-raw-token"));
+            assert!(!derived.endpoint.contains("frag_secret"));
+            assert!(!derived.endpoint.contains("hunter2"));
+            assert!(!derived.endpoint.contains('@'));
+        }
+    }
 }
