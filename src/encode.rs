@@ -15,7 +15,7 @@
 //! - Ephemeral cache breakpoints are planned and applied via [`crate::cache`] respecting the
 //!   hard 4-breakpoint cap and ~20-block lookback window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oms_contracts::{
     BlobRef, CacheRetention, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
@@ -39,11 +39,13 @@ use crate::{
         plan_cache_breakpoints,
     },
     config::{
-        AnthropicCacheTtl, AnthropicMessagesConfig, COMPACTION_BETA, EXTENDED_CACHE_TTL_BETA,
-        INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA,
+        AnthropicAuthMode, AnthropicCacheTtl, AnthropicMessagesConfig, CACHE_KEEPALIVE_BETA,
+        COMPACTION_BETA, EXTENDED_CACHE_TTL_BETA, EXTENDED_CONTEXT_1M_BETA,
+        INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA, OAUTH_AUTH_BETA,
     },
     error::{AnthropicError, MalformedCorrelationKind},
     replay::{ReplayPayloadStore, VerbatimJson},
+    slow_mode::{ANTHROPIC_SLOW_USAGE_LIMIT, ANTHROPIC_USAGE_LIMIT_HEADER},
 };
 
 mod prefix;
@@ -60,13 +62,18 @@ use tool_results::encode_ordered_tool_results;
 pub use tool_results::encode_tool_outcome;
 
 /// Options controlling Anthropic request encoding (contribution lookup, verbatim replay store,
-/// inline image resolution, and Wave 0 [`ModelRequestOptions`]).
+/// inline image resolution, Wave 0 [`ModelRequestOptions`], and Wave 2 `/slow` & `/extended-context`
+/// overrides).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
     pub contribution_resolver: Option<&'a dyn ContributionResolver>,
     pub replay_store: Option<&'a dyn ReplayPayloadStore>,
     pub image_resolver: Option<&'a dyn ImagePayloadResolver>,
     pub request_options: Option<&'a ModelRequestOptions>,
+    /// Optional per-request override for `/extended-context` (`context-1m-2025-08-07` beta).
+    pub extended_context: Option<bool>,
+    /// Optional per-request override for `/slow` (`anthropic-usage-limit: slow`).
+    pub slow_mode: Option<bool>,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -76,6 +83,8 @@ impl<'a> EncodeOptions<'a> {
             replay_store: None,
             image_resolver: None,
             request_options: None,
+            extended_context: None,
+            slow_mode: None,
         }
     }
 
@@ -102,6 +111,18 @@ impl<'a> EncodeOptions<'a> {
     /// Attach Wave 0 [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`, `SamplingParams`).
     pub const fn with_request_options(mut self, request_options: &'a ModelRequestOptions) -> Self {
         self.request_options = Some(request_options);
+        self
+    }
+
+    /// Override `/extended-context` (1M context window beta header opt-in) for this request.
+    pub const fn with_extended_context(mut self, enabled: bool) -> Self {
+        self.extended_context = Some(enabled);
+        self
+    }
+
+    /// Override `/slow` (slow serving lane header & tier) for this request.
+    pub const fn with_slow_mode(mut self, enabled: bool) -> Self {
+        self.slow_mode = Some(enabled);
         self
     }
 }
@@ -150,6 +171,9 @@ pub struct EncodedMessagesRequest {
     pub cache_plan: CacheBreakpointPlan,
     /// Deduplicated `anthropic-beta` header tokens required for this request.
     pub required_betas: Vec<String>,
+    /// Additional non-credential HTTP headers required for this request (e.g.
+    /// `anthropic-usage-limit: slow` when `/slow` is active).
+    pub extra_headers: BTreeMap<String, String>,
     /// Projection digest covering all messages in `plan.messages`.
     pub next_projection_digest: ContentDigest,
     /// Digest of `system`, `tools` and all messages of the request without cache breakpoints.
@@ -210,6 +234,14 @@ pub fn encode_messages_request(
     encode_messages_request_with_options(config, plan, &EncodeOptions::new())
 }
 
+/// Internal override used by [`crate::compaction::encode_compaction_request`] to reuse the
+/// exact verbatim replay, tool-order, and cache-planning pipeline for on-demand compaction.
+pub(crate) struct CompactionEncodeOverride<'a> {
+    pub(crate) instructions: Option<&'a str>,
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) model: Option<&'a str>,
+}
+
 /// Encode a frozen [`ProviderRequestPlan`] into an Anthropic Messages API request with
 /// verbatim signed replay, non-empty error `tool_result` guarantees, and 4-breakpoint /
 /// 20-block lookback prompt caching.
@@ -218,12 +250,27 @@ pub fn encode_messages_request_with_options(
     plan: &ProviderRequestPlan,
     options: &EncodeOptions<'_>,
 ) -> Result<EncodedMessagesRequest, AnthropicError> {
+    encode_messages_request_internal(config, plan, options, None)
+}
+
+pub(crate) fn encode_messages_request_internal(
+    config: &AnthropicMessagesConfig,
+    plan: &ProviderRequestPlan,
+    options: &EncodeOptions<'_>,
+    compaction_override: Option<&CompactionEncodeOverride<'_>>,
+) -> Result<EncodedMessagesRequest, AnthropicError> {
     config.validate()?;
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
     }
 
-    let compat_key = config.compatibility_key_for_model(effective_model(config, plan));
+    let model_name = compaction_override
+        .and_then(|ov| ov.model)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| effective_model(config, plan));
+
+    let compat_key = config.compatibility_key_for_model(model_name);
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
@@ -533,14 +580,28 @@ pub fn encode_messages_request_with_options(
         );
     }
 
-    // 8. Compute required `anthropic-beta` header tokens.
+    // 8. Compute required `anthropic-beta` header tokens and extra non-credential headers.
+    let extended_context_enabled = options
+        .extended_context
+        .unwrap_or_else(|| config.extended_context.is_extended_1m());
+    let (effective_service_tier, slow_lane_active) = resolve_service_tier(config, options);
+    let has_active_cache_breakpoints =
+        effective_prompt_caching && !cache_plan.breakpoints.is_empty();
     let required_betas = compute_required_betas(
         config,
-        resolved_replay.carries_signed_compaction,
+        resolved_replay.carries_signed_compaction || compaction_override.is_some(),
         resolved_replay.carries_legacy_compaction,
-        effective_prompt_caching && !cache_plan.breakpoints.is_empty(),
+        has_active_cache_breakpoints,
         effective_cache_ttl,
+        extended_context_enabled,
     );
+    let mut extra_headers = BTreeMap::new();
+    if slow_lane_active {
+        extra_headers.insert(
+            ANTHROPIC_USAGE_LIMIT_HEADER.to_owned(),
+            ANTHROPIC_SLOW_USAGE_LIMIT.to_owned(),
+        );
+    }
 
     // 9. Serialize wire body DIRECTLY using `VerbatimJson` for signed blocks so signed bytes
     //    NEVER pass through `serde_json::Value`!
@@ -565,23 +626,36 @@ pub fn encode_messages_request_with_options(
     let sampling = options
         .request_options
         .and_then(|req_opts| req_opts.sampling.as_ref());
-    let effective_max_tokens = sampling
-        .and_then(SamplingParams::max_output_tokens)
+    let effective_max_tokens = compaction_override
+        .and_then(|ov| ov.max_tokens)
+        .or_else(|| sampling.and_then(SamplingParams::max_output_tokens))
         .unwrap_or(config.max_tokens);
     let temperature = sampling.and_then(SamplingParams::temperature);
     let top_p = sampling.and_then(SamplingParams::top_p);
     let top_k = sampling.and_then(SamplingParams::top_k);
-    let stop_sequences = sampling
-        .map(SamplingParams::stop_sequences)
-        .filter(|seqs| !seqs.is_empty());
-    let service_tier = options
-        .request_options
-        .and_then(|req_opts| anthropic_service_tier(req_opts.service_tier));
+    // Anthropic rejects `stop_sequences` on on-demand compaction requests.
+    let stop_sequences = if compaction_override.is_some() {
+        None
+    } else {
+        sampling
+            .map(SamplingParams::stop_sequences)
+            .filter(|seqs| !seqs.is_empty())
+    };
+    let service_tier = anthropic_service_tier(effective_service_tier);
+    let compaction_wire = compaction_override.map(|ov| WireOnDemandCompaction {
+        r#type: "summarize",
+        instructions: ov.instructions,
+    });
+    let effective_stream = if compaction_override.is_some() {
+        false
+    } else {
+        config.stream
+    };
 
     let wire_request = WireAnthropicRequest {
-        model: effective_model(config, plan),
+        model: model_name,
         max_tokens: effective_max_tokens,
-        stream: config.stream,
+        stream: effective_stream,
         service_tier,
         temperature,
         top_p,
@@ -595,6 +669,7 @@ pub fn encode_messages_request_with_options(
         tools: if tools.is_empty() { None } else { Some(&tools) },
         thinking: thinking_wire.as_ref(),
         output_config: output_config.as_ref(),
+        compaction: compaction_wire.as_ref(),
         messages: wire_messages
             .iter()
             .map(|message| WireAnthropicMessage {
@@ -623,12 +698,20 @@ pub fn encode_messages_request_with_options(
         body,
         cache_plan,
         required_betas,
+        extra_headers,
         next_projection_digest,
         prefix_digest,
         covered_entries,
         compatibility_key: compat_key,
         stripped_foreign_attachments: resolved_replay.stripped_foreign_attachments,
     })
+}
+
+#[derive(Serialize)]
+struct WireOnDemandCompaction<'a> {
+    r#type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -654,6 +737,8 @@ struct WireAnthropicRequest<'a> {
     thinking: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compaction: Option<&'a WireOnDemandCompaction<'a>>,
     messages: Vec<WireAnthropicMessage<'a>>,
 }
 
@@ -684,12 +769,40 @@ const fn resolve_cache_settings(
     }
 }
 
+fn resolve_service_tier(
+    config: &AnthropicMessagesConfig,
+    options: &EncodeOptions<'_>,
+) -> (ServiceTier, bool) {
+    let req_tier = options
+        .request_options
+        .map_or(ServiceTier::Default, |req_opts| req_opts.service_tier);
+    let explicit_slow = options
+        .slow_mode
+        .unwrap_or_else(|| config.slow_mode.is_enabled());
+    let effective_tier = if req_tier != ServiceTier::Default {
+        req_tier
+    } else if config.service_tier != ServiceTier::Default {
+        config.service_tier
+    } else if explicit_slow {
+        ServiceTier::Slow
+    } else {
+        ServiceTier::Default
+    };
+    let slow_lane_active = explicit_slow || effective_tier == ServiceTier::Slow;
+    (effective_tier, slow_lane_active)
+}
+
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "private beta-flag aggregator computing the deduplicated anthropic-beta list"
+)]
 fn compute_required_betas(
     config: &AnthropicMessagesConfig,
     carries_signed_compaction: bool,
     carries_legacy_compaction: bool,
     has_active_cache_breakpoints: bool,
     effective_cache_ttl: AnthropicCacheTtl,
+    extended_context_enabled: bool,
 ) -> Vec<String> {
     let mut betas: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -716,6 +829,15 @@ fn compute_required_betas(
     }
     if has_active_cache_breakpoints && effective_cache_ttl == AnthropicCacheTtl::Extended1h {
         push_beta(EXTENDED_CACHE_TTL_BETA);
+    }
+    if has_active_cache_breakpoints && config.cache_keepalive.is_enabled() {
+        if config.auth_mode == AnthropicAuthMode::OAuthBearer {
+            push_beta(OAUTH_AUTH_BETA);
+        }
+        push_beta(CACHE_KEEPALIVE_BETA);
+    }
+    if extended_context_enabled {
+        push_beta(EXTENDED_CONTEXT_1M_BETA);
     }
 
     betas

@@ -5,7 +5,8 @@ use std::fmt;
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
-    ReplayDigestMismatch, UnresolvedContribution, WireCallIdConflict,
+    ReplayDigestMismatch, ThinkingLoopDetection, ThinkingLoopKind, UnresolvedContribution,
+    WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -98,6 +99,13 @@ pub enum AnthropicError {
     #[error("provider event stream receiver dropped")]
     StreamReceiverClosed,
 
+    /// Configured [`oms_provider_support::ThinkingLoopDetector`] aborted a degenerate reasoning loop.
+    #[error("degenerate thinking loop detected ({kind}): {detection}")]
+    ThinkingLoopDetected {
+        kind: ThinkingLoopKind,
+        detection: ThinkingLoopDetection,
+    },
+
     /// Underlying `oms-contracts` validation failure.
     #[error("contract error: {0}")]
     Contract(#[from] ContractError),
@@ -111,6 +119,11 @@ impl AnthropicError {
     /// Returns `true` if this error is an RFC-0001 B4 malformed native correlation rejection.
     pub const fn is_malformed_native_correlation(&self) -> bool {
         matches!(self, Self::MalformedNativeCorrelation { .. })
+    }
+
+    /// Returns `true` if this error was caused by a detected degenerate reasoning loop.
+    pub const fn is_thinking_loop_detected(&self) -> bool {
+        matches!(self, Self::ThinkingLoopDetected { .. })
     }
 }
 

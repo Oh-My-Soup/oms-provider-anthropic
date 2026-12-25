@@ -4,7 +4,7 @@
 use oms_contracts::{ProviderEvent, ProviderTurnResult};
 use tokio::sync::mpsc;
 
-use crate::error::AnthropicError;
+use crate::{error::AnthropicError, stream_filter::StreamFilterReport};
 
 /// Completed turn whose terminal events have not yet been committed downstream.
 ///
@@ -14,6 +14,7 @@ use crate::error::AnthropicError;
 #[derive(Debug)]
 pub(crate) struct PreparedTurn {
     pub(crate) result: ProviderTurnResult,
+    pub(crate) filter_report: StreamFilterReport,
     pending_ack: Option<ProviderEvent>,
     terminal_events: Vec<ProviderEvent>,
     emitted_any_delta: bool,
@@ -97,9 +98,11 @@ impl<'a> AttemptEventSink<'a> {
         &mut self,
         result: ProviderTurnResult,
         terminal_events: Vec<ProviderEvent>,
+        filter_report: StreamFilterReport,
     ) -> PreparedTurn {
         PreparedTurn {
             result,
+            filter_report,
             pending_ack: self.pending_ack.take(),
             terminal_events,
             emitted_any_delta: self.emitted_any_delta,

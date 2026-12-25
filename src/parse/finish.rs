@@ -52,7 +52,7 @@ pub(super) fn build_refusal_diagnostic(
     let partial_text: String = blocks
         .values()
         .filter_map(|block| match block {
-            BlockState::Text { text } if !text.trim().is_empty() => Some(text.trim()),
+            BlockState::Text { text, .. } if !text.trim().is_empty() => Some(text.trim()),
             _ => None,
         })
         .collect::<Vec<_>>()

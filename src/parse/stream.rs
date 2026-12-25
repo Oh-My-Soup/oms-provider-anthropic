@@ -7,10 +7,15 @@ use oms_provider_support::{
 use tokio::sync::mpsc;
 
 use super::{
-    AttemptEventSink, ParseContext, PreparedTurn, StreamAccumulator, finalize_turn,
-    process_sse_frame,
+    AttemptEventSink, ParseContext, PreparedTurn, StreamAccumulator,
+    blocks::flush_active_text_block, finalize_turn, process_sse_frame,
 };
-use crate::{config::LogicalCallIdAllocator, error::AnthropicError, replay::ReplayPayloadStore};
+use crate::{
+    config::LogicalCallIdAllocator,
+    error::AnthropicError,
+    replay::ReplayPayloadStore,
+    stream_filter::{AnthropicStreamFilterConfig, StreamFilterReport},
+};
 
 /// Parser for a stream that arrives in chunks of any size.
 #[derive(Debug, Default)]
@@ -21,6 +26,15 @@ pub(crate) struct MessagesStreamParser {
 }
 
 impl MessagesStreamParser {
+    /// Construct a parser with explicit [`AnthropicStreamFilterConfig`].
+    pub(crate) fn with_filters(filter_config: AnthropicStreamFilterConfig) -> Self {
+        Self {
+            decoder: SseDecoder::default(),
+            acc: StreamAccumulator::with_filters(filter_config),
+            done: false,
+        }
+    }
+
     /// Parse the next bytes and emit delta events into `sink`. Returns `true` when the
     /// message is complete, and ignores everything after that.
     pub(crate) async fn push_chunk(
@@ -65,6 +79,7 @@ impl MessagesStreamParser {
                     .to_owned(),
             ));
         }
+        flush_active_text_block(&mut self.acc, sink).await?;
         finalize_turn(self.acc, ctx, replay_store, sink)
     }
 
@@ -103,20 +118,45 @@ pub async fn parse_messages_stream(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AnthropicError> {
+    let (result, _report) = parse_messages_stream_with_filters(
+        sse_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        AnthropicStreamFilterConfig::disabled(),
+        event_tx,
+    )
+    .await?;
+    Ok(result)
+}
+
+/// Parse an Anthropic Messages SSE stream with configurable [`AnthropicStreamFilterConfig`]
+/// (`ThinkingLoopDetector` and `StreamMarkupHealer`), never mutating signed Anthropic thinking
+/// blocks or signatures.
+pub async fn parse_messages_stream_with_filters(
+    sse_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    filter_config: AnthropicStreamFilterConfig,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(ProviderTurnResult, StreamFilterReport), AnthropicError> {
     if sse_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(limit_error(SseBodyError::BodyTooLong {
             length: sse_bytes.len(),
         }));
     }
     let mut sink = AttemptEventSink::new(event_tx);
-    let mut parser = MessagesStreamParser::default();
+    let mut parser = MessagesStreamParser::with_filters(filter_config);
     parser
         .push_chunk(sse_bytes, ctx, id_alloc, &mut sink)
         .await?;
     let prepared = parser
         .finish(ctx, id_alloc, replay_store, &mut sink)
         .await?;
-    prepared.commit(event_tx).await
+    let report = prepared.filter_report;
+    let result = prepared.commit(event_tx).await?;
+    Ok((result, report))
 }
 
 fn limit_error(error: SseBodyError) -> AnthropicError {

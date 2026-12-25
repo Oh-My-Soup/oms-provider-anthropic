@@ -2,7 +2,7 @@
 //! `LogicalCallId` sources it uses (RFC-0001 §2.2, §4.3, §4.4 Slot 1, R19).
 
 use oms_contracts::{
-    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId,
+    ProviderAccountAffinity, RedirectPolicy, ReplayCompatibilityKey, SecretHandleId, ServiceTier,
 };
 pub use oms_provider_support::{LogicalCallIdAllocator, RetryPolicy};
 pub use oms_sdk::{
@@ -11,7 +11,17 @@ pub use oms_sdk::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{error::AnthropicError, thinking::AnthropicEffort};
+use crate::{
+    error::AnthropicError,
+    keepalive::AnthropicCacheKeepaliveMode,
+    slow_mode::{AnthropicContextWindow, AnthropicSlowMode},
+    stream_filter::{AnthropicStreamFilterConfig, StreamHealConfig, ThinkingLoopConfig},
+    thinking::AnthropicEffort,
+};
+pub use crate::{
+    keepalive::{CACHE_KEEPALIVE_BETA, OAUTH_AUTH_BETA},
+    slow_mode::{EXTENDED_CONTEXT_1M_BETA, FAST_MODE_BETA},
+};
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
 pub const PROVIDER_MODULE_ID: &str = "oms/provider-anthropic";
@@ -201,6 +211,26 @@ pub struct AnthropicMessagesConfig {
     /// Bounded pre-delta retry policy for transient HTTP failures and benign empty completions.
     #[serde(default)]
     pub retry_policy: RetryPolicy,
+    /// Default serving tier hint (`Default`, `Fast`, `UltraFast`, `Slow`) when a request does not
+    /// supply a per-turn [`oms_contracts::ModelRequestOptions::service_tier`].
+    #[serde(default)]
+    pub service_tier: ServiceTier,
+    /// Explicit `/slow` slow-mode opt-in stamping `service_tier: "standard_only"` and
+    /// `anthropic-usage-limit: slow`.
+    #[serde(default)]
+    pub slow_mode: AnthropicSlowMode,
+    /// Explicit `/extended-context` 1M context window opt-in advertising
+    /// [`EXTENDED_CONTEXT_1M_BETA`] (`context-1m-2025-08-07`).
+    #[serde(default)]
+    pub extended_context: AnthropicContextWindow,
+    /// Opt-in advertisement of [`CACHE_KEEPALIVE_BETA`] (`cache-keepalive-2026-09-03`) on
+    /// prompt-cached requests.
+    #[serde(default)]
+    pub cache_keepalive: AnthropicCacheKeepaliveMode,
+    /// Configurable streaming filters (`ThinkingLoopDetector` and `StreamMarkupHealer`).
+    /// Skipped during serde serialization/deserialization and defaults to disabled.
+    #[serde(skip)]
+    pub stream_filters: AnthropicStreamFilterConfig,
 }
 
 fn default_anthropic_version() -> String {
@@ -249,6 +279,11 @@ impl AnthropicMessagesConfig {
             timeout_ms: DEFAULT_TIMEOUT_MS,
             stream: true,
             retry_policy: RetryPolicy::default(),
+            service_tier: ServiceTier::Default,
+            slow_mode: AnthropicSlowMode::Disabled,
+            extended_context: AnthropicContextWindow::Standard,
+            cache_keepalive: AnthropicCacheKeepaliveMode::Disabled,
+            stream_filters: AnthropicStreamFilterConfig::disabled(),
         }
     }
 
@@ -326,6 +361,52 @@ impl AnthropicMessagesConfig {
     /// retries.
     pub const fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
+        self
+    }
+
+    /// Configure the default [`ServiceTier`] hint for turns without a per-request override.
+    pub const fn with_service_tier(mut self, service_tier: ServiceTier) -> Self {
+        self.service_tier = service_tier;
+        self
+    }
+
+    /// Opt requests in or out of `/slow` mode (`service_tier: "standard_only"` and
+    /// `anthropic-usage-limit: slow`).
+    pub const fn with_slow_mode(mut self, enabled: bool) -> Self {
+        self.slow_mode = AnthropicSlowMode::from_bool(enabled);
+        self
+    }
+
+    /// Opt requests in or out of `/extended-context` (advertises `context-1m-2025-08-07` beta).
+    pub const fn with_extended_context(mut self, enabled: bool) -> Self {
+        self.extended_context = AnthropicContextWindow::from_bool(enabled);
+        self
+    }
+
+    /// Opt requests in or out of advertising `cache-keepalive-2026-09-03`.
+    pub const fn with_cache_keepalive(mut self, enabled: bool) -> Self {
+        self.cache_keepalive = AnthropicCacheKeepaliveMode::from_bool(enabled);
+        self
+    }
+
+    /// Configure streaming filters (`ThinkingLoopDetector` and `StreamMarkupHealer`).
+    pub const fn with_stream_filters(
+        mut self,
+        stream_filters: AnthropicStreamFilterConfig,
+    ) -> Self {
+        self.stream_filters = stream_filters;
+        self
+    }
+
+    /// Enable degenerate thinking-loop detection with `config`.
+    pub const fn with_thinking_loop_detection(mut self, config: ThinkingLoopConfig) -> Self {
+        self.stream_filters = self.stream_filters.with_thinking_loop(config);
+        self
+    }
+
+    /// Enable visible-text stream markup healing with `config` (never modifies signed thinking).
+    pub const fn with_stream_markup_healing(mut self, config: StreamHealConfig) -> Self {
+        self.stream_filters = self.stream_filters.with_markup_healer(config);
         self
     }
 
