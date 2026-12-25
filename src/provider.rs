@@ -308,6 +308,8 @@ impl AnthropicMessagesProvider {
                         status,
                         provider_code,
                         body_excerpt,
+                        retryable: true,
+                        retry_after,
                     },
                     emitted_any_delta: false,
                     retry_after,
@@ -320,6 +322,8 @@ impl AnthropicMessagesProvider {
                     status,
                     provider_code,
                     body_excerpt,
+                    retryable: false,
+                    retry_after: None,
                 });
             }
         }

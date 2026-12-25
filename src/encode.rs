@@ -18,8 +18,8 @@
 use std::collections::{HashMap, HashSet};
 
 use oms_contracts::{
-    BlobRef, CacheRetention, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId,
-    MessageRole, ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
+    CacheRetention, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
+    ModelRequestOptions, ProviderCallId, ProviderRequestPlan, ReplayCompatibilityKey,
     SamplingParams, ServiceTier, ToolCallSpec, ToolDescriptor, ToolResultBlock,
 };
 pub use oms_provider_support::{
@@ -27,8 +27,7 @@ pub use oms_provider_support::{
 };
 use oms_provider_support::{
     extract_host_call_order, full_history_call_ids, plain_text, projection_digest,
-    resolve_and_encode_image_ref_with_limit, resolve_request_contributions, scrub_error_label,
-    turn_local_position,
+    resolve_request_contributions, scrub_error_label, turn_local_position,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -44,14 +43,21 @@ use crate::{
     },
     error::{AnthropicError, MalformedCorrelationKind},
     replay::{ReplayPayloadStore, VerbatimJson},
-    thinking::validate_sampling_options,
+    thinking::{anthropic_max_request_images_for_config, validate_sampling_options},
 };
 
+mod images;
 mod prefix;
 mod replay_resolution;
 mod reply;
 mod tool_results;
 
+pub use images::{
+    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES,
+    ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT,
+};
+use images::{ImageSlotKey, encode_image_slot, pre_resolve_newest_images};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
 use prefix::PrefixDigest;
 use replay_resolution::resolve_replay_attachments;
@@ -59,27 +65,6 @@ use reply::restore_reply_order;
 pub(crate) use reply::{REDACTED_THINKING_REASON, content_layout, text_block, tool_use_block};
 use tool_results::encode_ordered_tool_results;
 pub use tool_results::encode_tool_outcome;
-
-/// Maximum base64-encoded size Anthropic accepts for a single inline image (10 MB).
-pub const ANTHROPIC_MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
-
-/// Maximum raw byte length for a single inline image whose base64 encoding fits within
-/// [`ANTHROPIC_MAX_IMAGE_BASE64_BYTES`] (7.5 MB raw -> 10 MB base64).
-pub const ANTHROPIC_MAX_IMAGE_RAW_BYTES: usize = (ANTHROPIC_MAX_IMAGE_BASE64_BYTES / 4) * 3;
-
-/// Maximum number of inline images permitted in a single Anthropic Messages request (`CS-37`).
-pub const ANTHROPIC_MAX_REQUEST_IMAGES: usize = 100;
-
-/// Maximum aggregate base64 image payload budget across a single Anthropic Messages request
-/// (128 MB, `CS-37`).
-pub const ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES: usize = 128_000_000;
-
-/// Running image count and total base64 byte budget for one encoded request (`CS-37`).
-#[derive(Debug, Default)]
-pub(crate) struct ImageBudget {
-    image_count: usize,
-    total_base64_bytes: usize,
-}
 
 /// Options controlling Anthropic request encoding (contribution lookup, verbatim replay store,
 /// inline image resolution, and [`ModelRequestOptions`]).
@@ -138,49 +123,6 @@ pub const fn anthropic_service_tier(service_tier: ServiceTier) -> Option<&'stati
         ServiceTier::Default => None,
         ServiceTier::Fast | ServiceTier::UltraFast => Some("auto"),
         ServiceTier::Slow => Some("standard_only"),
-    }
-}
-
-pub(crate) fn image_placeholder_text(blob_ref: &BlobRef, media_type: &str) -> String {
-    format!("[image_ref: {media_type} {blob_ref}]")
-}
-
-pub(crate) fn encode_image_ref_block(
-    blob_ref: &BlobRef,
-    media_type: &str,
-    image_resolver: Option<&dyn ImagePayloadResolver>,
-    budget: &mut ImageBudget,
-) -> Result<Value, AnthropicError> {
-    let Some(resolver) = image_resolver else {
-        return Ok(text_block(&image_placeholder_text(blob_ref, media_type)));
-    };
-    if budget.image_count >= ANTHROPIC_MAX_REQUEST_IMAGES {
-        return Err(AnthropicError::InvalidConfig(format!(
-            "request exceeds Anthropic limit of {ANTHROPIC_MAX_REQUEST_IMAGES} inline images"
-        )));
-    }
-    let remaining_base64 =
-        ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES.saturating_sub(budget.total_base64_bytes);
-    let remaining_raw = (remaining_base64 / 4).saturating_mul(3);
-    let max_raw_bytes = ANTHROPIC_MAX_IMAGE_RAW_BYTES.min(remaining_raw);
-    match resolve_and_encode_image_ref_with_limit(
-        blob_ref,
-        media_type,
-        resolver,
-        max_raw_bytes,
-        None,
-    ) {
-        Ok(encoded) => {
-            budget.image_count = budget.image_count.saturating_add(1);
-            budget.total_base64_bytes = budget
-                .total_base64_bytes
-                .saturating_add(encoded.base64_data().len());
-            Ok(encoded.to_anthropic_image_block())
-        }
-        Err(ImageEncodeError::MissingPayload { .. }) => {
-            Ok(text_block(&image_placeholder_text(blob_ref, media_type)))
-        }
-        Err(error) => Err(AnthropicError::ImageEncode(error)),
     }
 }
 
@@ -272,6 +214,7 @@ pub fn encode_messages_request_with_options(
         if let Some(sampling) = request_options.sampling.as_ref() {
             validate_sampling_options(
                 model,
+                &config.anthropic_version,
                 config.thinking.as_ref(),
                 config.max_tokens,
                 sampling,
@@ -280,7 +223,6 @@ pub fn encode_messages_request_with_options(
     }
 
     let compat_key = config.compatibility_key_for_model(model);
-    let mut image_budget = ImageBudget::default();
     let covered_entries: Vec<u64> = plan.messages.iter().map(|msg| msg.entry_id).collect();
     let next_projection_digest = compute_projection_digest(config, plan, &covered_entries);
 
@@ -338,8 +280,15 @@ pub fn encode_messages_request_with_options(
         }
     }
 
-    // 5. Encode tool descriptors.
+    // 5. Encode tool descriptors and pre-resolve newest images within model/byte limits.
     let mut tools: Vec<Value> = plan.tools.iter().map(encode_tool_descriptor).collect();
+    let max_request_images = anthropic_max_request_images_for_config(model, &config.extra_betas);
+    let mut resolved_images = pre_resolve_newest_images(
+        plan,
+        msg_start_idx,
+        max_request_images,
+        options.image_resolver,
+    )?;
 
     // 6. Encode messages with verbatim signed thinking/redacted/compaction preservation
     //    and canonical tool_result ordering.
@@ -372,9 +321,9 @@ pub fn encode_messages_request_with_options(
         match msg.role {
             MessageRole::System | MessageRole::Developer | MessageRole::User => {
                 let mut blocks: Vec<EncodedWireBlock> = Vec::new();
-                let mut inline_results: Vec<&ToolResultBlock> = Vec::new();
+                let mut inline_results: Vec<(usize, usize, &ToolResultBlock)> = Vec::new();
 
-                for block in &msg.content {
+                for (block_idx, block) in msg.content.iter().enumerate() {
                     match block {
                         ContentBlock::Text { text } => {
                             if !text.trim().is_empty() {
@@ -390,12 +339,16 @@ pub fn encode_messages_request_with_options(
                             blob_ref,
                             media_type,
                         } => {
-                            let image_block = encode_image_ref_block(
+                            let image_block = encode_image_slot(
+                                ImageSlotKey {
+                                    message: idx,
+                                    block: block_idx,
+                                    sub_block: None,
+                                },
                                 blob_ref,
                                 media_type,
-                                options.image_resolver,
-                                &mut image_budget,
-                            )?;
+                                &mut resolved_images,
+                            );
                             blocks.push(EncodedWireBlock::CacheableJson(image_block));
                         }
                         ContentBlock::ArtifactRef {
@@ -416,7 +369,7 @@ pub fn encode_messages_request_with_options(
                             })));
                         }
                         ContentBlock::ToolResult(res) => {
-                            inline_results.push(res);
+                            inline_results.push((idx, block_idx, res));
                         }
                     }
                 }
@@ -426,8 +379,7 @@ pub fn encode_messages_request_with_options(
                         &inline_results,
                         &call_id_by_logical,
                         &expected_call_order,
-                        options.image_resolver,
-                        &mut image_budget,
+                        &mut resolved_images,
                     )?;
                     result_blocks.extend(blocks);
                     push_or_merge_user_message(
@@ -532,7 +484,7 @@ pub fn encode_messages_request_with_options(
             MessageRole::Tool => {
                 // Merge contiguous Tool messages into a single Anthropic `"user"` message with
                 // `tool_result` blocks ordered strictly in canonical `tool_use` call order!
-                let mut grouped_results: Vec<&ToolResultBlock> = Vec::new();
+                let mut grouped_results: Vec<(usize, usize, &ToolResultBlock)> = Vec::new();
                 let mut entry_ids: Vec<u64> = Vec::new();
                 while let Some(tool_msg) = plan
                     .messages
@@ -540,9 +492,9 @@ pub fn encode_messages_request_with_options(
                     .filter(|next| next.role == MessageRole::Tool)
                 {
                     entry_ids.push(tool_msg.entry_id);
-                    for block in &tool_msg.content {
+                    for (block_idx, block) in tool_msg.content.iter().enumerate() {
                         if let ContentBlock::ToolResult(res) = block {
-                            grouped_results.push(res);
+                            grouped_results.push((idx, block_idx, res));
                         }
                     }
                     idx += 1;
@@ -552,8 +504,7 @@ pub fn encode_messages_request_with_options(
                     &grouped_results,
                     &call_id_by_logical,
                     &expected_call_order,
-                    options.image_resolver,
-                    &mut image_budget,
+                    &mut resolved_images,
                 )?;
                 if !result_blocks.is_empty() {
                     push_or_merge_user_message(

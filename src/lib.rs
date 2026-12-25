@@ -53,10 +53,11 @@ pub use config::{
 };
 pub use encode::{
     ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES,
-    ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES, ContributionResolver,
-    EncodeOptions, EncodedImageBlock, EncodedMessagesRequest, ImageEncodeError,
-    ImagePayloadResolver, InMemoryContributionResolver, InMemoryImagePayloadResolver,
-    anthropic_service_tier, compute_projection_digest, effective_model, encode_messages_request,
+    ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ContributionResolver, EncodeOptions,
+    EncodedImageBlock, EncodedMessagesRequest, ImageEncodeError, ImagePayloadResolver,
+    InMemoryContributionResolver, InMemoryImagePayloadResolver, anthropic_service_tier,
+    compute_projection_digest, effective_model, encode_messages_request,
     encode_messages_request_with_options, encode_tool_descriptor, encode_tool_outcome,
 };
 pub use error::{AnthropicError, MalformedCorrelationKind};
@@ -72,4 +73,4 @@ pub use replay::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock,
     load_verified_payload, store_verified_payload,
 };
-pub use thinking::AnthropicEffort;
+pub use thinking::{AnthropicEffort, anthropic_max_request_images};

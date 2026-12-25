@@ -1,6 +1,6 @@
 //! Error definitions for `oms-provider-anthropic` (RFC-0001 §4.4 Slot 1, B4, R19).
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
@@ -55,12 +55,25 @@ pub enum AnthropicError {
     #[error("invalid Anthropic Messages provider config: {0}")]
     InvalidConfig(String),
 
+    /// Request-level sampling parameter or output budget is incompatible with the target model,
+    /// API version, or active thinking mode (`CS-32`).
+    #[error("unsupported sampling option `{parameter}` for model `{model}`: {reason}")]
+    UnsupportedSampling {
+        parameter: String,
+        model: String,
+        reason: String,
+    },
+
     /// HTTP credential broker returned a non-2xx status code.
-    #[error("Anthropic Messages HTTP error {status} (code={provider_code:?}): {body_excerpt}")]
+    #[error(
+        "Anthropic Messages HTTP error {status} (code={provider_code:?}, retryable={retryable}): {body_excerpt}"
+    )]
     HttpStatus {
         status: u16,
         provider_code: Option<String>,
         body_excerpt: String,
+        retryable: bool,
+        retry_after: Option<Duration>,
     },
 
     /// Provider emitted an explicit SSE or JSON `error` payload.
@@ -149,6 +162,48 @@ impl From<AnthropicError> for SdkError {
             AnthropicError::Broker(sdk_err) => sdk_err,
             AnthropicError::Contract(contract_err) => Self::Contract(contract_err),
             AnthropicError::InvalidConfig(msg) => Self::InvalidArgument(msg),
+            AnthropicError::UnsupportedSampling { .. } => Self::InvalidArgument(err.to_string()),
+            AnthropicError::HttpStatus {
+                status,
+                ref provider_code,
+                ref body_excerpt,
+                retryable,
+                retry_after,
+            } => {
+                let context_overflow =
+                    is_anthropic_context_overflow(status, provider_code.as_deref(), body_excerpt);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
+            AnthropicError::ProviderResponseFailed {
+                ref code,
+                ref message,
+            } => {
+                let (status, retryable) = match code.as_deref() {
+                    Some("rate_limit_error") => (429, true),
+                    Some("overloaded_error") => (529, true),
+                    Some("api_error") => (500, true),
+                    Some("authentication_error") => (401, false),
+                    Some("permission_error") => (403, false),
+                    Some("not_found_error") => (404, false),
+                    Some("request_too_large") => (413, false),
+                    _ => (400, false),
+                };
+                let context_overflow =
+                    is_anthropic_context_overflow(status, code.as_deref(), message);
+                Self::ProviderRejected {
+                    status,
+                    retryable: retryable && !context_overflow,
+                    retry_after: None,
+                    context_overflow,
+                    message: err.to_string(),
+                }
+            }
             AnthropicError::ImageEncode(ref img_err) => match img_err {
                 ImageEncodeError::MissingPayload { .. } => Self::NotFound(err.to_string()),
                 ImageEncodeError::UnsupportedMediaType { .. }
@@ -164,4 +219,27 @@ impl From<AnthropicError> for SdkError {
             other => Self::Internal(other.to_string()),
         }
     }
+}
+
+/// Detect Anthropic context-window overflow rejections without misclassifying rate-limit messages.
+fn is_anthropic_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
+    if status == 429 || code == Some("rate_limit_error") {
+        return false;
+    }
+    if !matches!(status, 400 | 413)
+        && !matches!(code, Some("invalid_request_error" | "request_too_large"))
+    {
+        return false;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("per min") || lower.contains("per minute") || lower.contains("rate limit") {
+        return false;
+    }
+    lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+        || lower.contains("exceeds context")
+        || lower.contains("exceed the model's maximum context")
+        || lower.contains("maximum context length")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context window")
 }

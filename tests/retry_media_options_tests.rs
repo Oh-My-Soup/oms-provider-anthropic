@@ -28,12 +28,13 @@ use oms_contracts::{
     SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_anthropic::{
-    ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES, AnthropicCacheTtl, AnthropicError,
+    ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, AnthropicCacheTtl, AnthropicError,
     AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicThinkingConfig,
     AtomicEpochProvider, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, EXTENDED_CACHE_TTL_BETA,
     EncodeOptions, EpochSnapshot, FixedClock, ImageEncodeError, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, PROVIDER_MODULE_ID, RetryPolicy, anthropic_service_tier,
-    encode_messages_request_with_options,
+    InMemoryImagePayloadResolver, PROVIDER_MODULE_ID, RetryPolicy, anthropic_max_request_images,
+    anthropic_service_tier, encode_messages_request_with_options,
 };
 use oms_provider_support::{ImagePayloadLookup, encode_base64};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -1103,21 +1104,40 @@ async fn multimodal_image_ref_encodes_native_anthropic_base64_blocks_and_tool_re
 }
 
 #[tokio::test]
-async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_tampered_and_unconfigured_resolver()
- {
+async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keeping_newest() {
+    assert_eq!(
+        anthropic_max_request_images("claude-sonnet-4-5-20250929"),
+        ANTHROPIC_MAX_REQUEST_IMAGES
+    );
+    assert_eq!(
+        anthropic_max_request_images("claude-haiku-4-5-20251001"),
+        ANTHROPIC_MAX_REQUEST_IMAGES
+    );
+    assert_eq!(
+        anthropic_max_request_images("claude-opus-4-6"),
+        ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT
+    );
+    assert_eq!(
+        anthropic_max_request_images("claude-opus-4-7"),
+        ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT
+    );
+    assert_eq!(
+        anthropic_max_request_images("claude-mythos-preview"),
+        ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT
+    );
+
     let sample_bytes = b"valid-bytes".to_vec();
     let valid_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&sample_bytes));
-    let empty_ref = BlobRef::new("blob:empty-img").unwrap();
+    let empty_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b""));
     let missing_ref = BlobRef::new("blob:missing-img").unwrap();
-    let tampered_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"expected-bytes"));
 
     let mut resolver = InMemoryImagePayloadResolver::new();
     resolver.insert(valid_ref.clone(), sample_bytes);
     resolver.insert(empty_ref.clone(), Vec::new());
-    resolver.insert(tampered_ref.clone(), b"tampered-bytes".to_vec());
     let resolver = Arc::new(resolver);
 
-    // 1. Disallowed MIME types fail closed before touching the HTTP broker.
+    // 1. Unsupported MIME types (e.g. from v3 imports) degrade to text placeholders both with
+    //    and without a resolver so historical images never wedge a session.
     for bad_mime in [
         "image/svg+xml",
         "image/bmp",
@@ -1131,129 +1151,148 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_tampe
                 media_type: bad_mime.to_owned(),
             }],
         )]);
-        let broker = Arc::new(SequenceMockBroker::new(Vec::new()));
-        let provider = AnthropicMessagesProvider::new(base_config(), broker.clone())
-            .unwrap()
-            .with_image_resolver(resolver.clone());
-        let (tx, _rx) = mpsc::channel(8);
-        let err = provider
-            .stream_turn_typed(plan.clone(), tx)
-            .await
-            .expect_err("disallowed MIME type must fail closed");
-        assert!(
-            matches!(
-                err,
-                AnthropicError::ImageEncode(ImageEncodeError::UnsupportedMediaType { .. })
-            ),
-            "expected UnsupportedMediaType for {bad_mime}, got {err:?}"
-        );
-        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
-        assert_eq!(broker.captured().len(), 0);
-
-        // Without an image resolver configured, the encoder preserves a text placeholder so
-        // historical messages never block subsequent turns of the session.
-        let placeholder_req =
-            encode_messages_request_with_options(&base_config(), &plan, &EncodeOptions::new())
-                .expect("without resolver, ImageRef must fall back to placeholder text");
-        let placeholder_block = &placeholder_req.body["messages"][0]["content"][0];
-        assert_eq!(placeholder_block["type"], "text");
-        assert_eq!(
-            placeholder_block["text"],
-            format!("[image_ref: {bad_mime} {valid_ref}]")
-        );
+        for opts in [
+            EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+            EncodeOptions::new(),
+        ] {
+            let encoded = encode_messages_request_with_options(&base_config(), &plan, &opts)
+                .expect("unsupported MIME must degrade to placeholder text");
+            let block = &encoded.body["messages"][0]["content"][0];
+            assert_eq!(block["type"], "text");
+            assert_eq!(
+                block["text"],
+                format!("[image_ref: {bad_mime} {valid_ref}]")
+            );
+        }
     }
 
-    // 2. Oversized image payload (> ANTHROPIC_MAX_IMAGE_RAW_BYTES, i.e. > 10 MB base64) fails closed.
+    // 2. Oversized image payload (> 7.5 MB raw / > 10 MB base64) degrades to text placeholder.
+    let huge_ref = BlobRef::new("blob:huge-img").unwrap();
     let oversized_plan = simple_plan(vec![user_message(
         1,
         vec![ContentBlock::ImageRef {
-            blob_ref: BlobRef::new("blob:huge-img").unwrap(),
+            blob_ref: huge_ref.clone(),
             media_type: "image/jpeg".to_owned(),
         }],
     )]);
-    let oversized_resolver: Arc<dyn ImagePayloadResolver> = Arc::new(OversizedStubResolver {
+    let oversized_resolver = OversizedStubResolver {
         reported_len: ANTHROPIC_MAX_IMAGE_RAW_BYTES + 1,
-    });
-    let broker_oversized = Arc::new(SequenceMockBroker::new(Vec::new()));
-    let provider_oversized =
-        AnthropicMessagesProvider::new(base_config(), broker_oversized.clone())
-            .unwrap()
-            .with_image_resolver(oversized_resolver);
-    let (tx_over, _rx_over) = mpsc::channel(8);
-    let over_err = provider_oversized
-        .stream_turn_typed(oversized_plan, tx_over)
-        .await
-        .expect_err("oversized image must fail closed");
-    assert!(matches!(
-        over_err,
-        AnthropicError::ImageEncode(ImageEncodeError::PayloadTooLarge {
-            byte_len,
-            max_bytes: ANTHROPIC_MAX_IMAGE_RAW_BYTES,
-        }) if byte_len == ANTHROPIC_MAX_IMAGE_RAW_BYTES + 1
-    ));
-    assert!(matches!(
-        SdkError::from(over_err),
-        SdkError::InvalidArgument(_)
-    ));
-    assert_eq!(broker_oversized.captured().len(), 0);
+    };
+    let oversized_encoded = encode_messages_request_with_options(
+        &base_config(),
+        &oversized_plan,
+        &EncodeOptions::new().with_image_resolver(&oversized_resolver),
+    )
+    .expect("oversized image must degrade to text placeholder");
+    assert_eq!(
+        oversized_encoded.body["messages"][0]["content"][0]["type"],
+        "text"
+    );
+    assert_eq!(
+        oversized_encoded.body["messages"][0]["content"][0]["text"],
+        format!("[image_ref: image/jpeg {huge_ref}]")
+    );
 
-    // 2b. Request exceeding ANTHROPIC_MAX_REQUEST_IMAGES fails closed before encoding past the cap.
-    let too_many_blocks: Vec<ContentBlock> = (0..=ANTHROPIC_MAX_REQUEST_IMAGES)
-        .map(|_| ContentBlock::ImageRef {
-            blob_ref: valid_ref.clone(),
+    // 3. Empty, missing, and unconfigured-resolver images all degrade to text placeholders.
+    for (blob_ref, media_type, use_resolver) in [
+        (empty_ref, "image/gif", true),
+        (missing_ref, "image/png", true),
+        (valid_ref.clone(), "image/png", false),
+    ] {
+        let plan = simple_plan(vec![user_message(
+            1,
+            vec![ContentBlock::ImageRef {
+                blob_ref: blob_ref.clone(),
+                media_type: media_type.to_owned(),
+            }],
+        )]);
+        let opts = if use_resolver {
+            EncodeOptions::new().with_image_resolver(resolver.as_ref())
+        } else {
+            EncodeOptions::new()
+        };
+        let encoded = encode_messages_request_with_options(&base_config(), &plan, &opts)
+            .expect("unresolvable image must degrade to placeholder text");
+        assert_eq!(encoded.body["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(
+            encoded.body["messages"][0]["content"][0]["text"],
+            format!("[image_ref: {media_type} {blob_ref}]")
+        );
+    }
+
+    // 4. Exceeding 100 images on a 200k-context model keeps the 100 NEWEST images and replaces
+    //    the OLDEST images with text placeholders instead of failing the turn.
+    let mut oldest_to_newest = Vec::with_capacity(ANTHROPIC_MAX_REQUEST_IMAGES + 3);
+    let mut many_resolver = InMemoryImagePayloadResolver::new();
+    for idx in 0..(ANTHROPIC_MAX_REQUEST_IMAGES + 3) {
+        let bytes = format!("img-payload-{idx}").into_bytes();
+        let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+        many_resolver.insert(blob_ref.clone(), bytes);
+        oldest_to_newest.push(blob_ref);
+    }
+    let many_blocks: Vec<ContentBlock> = oldest_to_newest
+        .iter()
+        .map(|blob_ref| ContentBlock::ImageRef {
+            blob_ref: blob_ref.clone(),
             media_type: "image/png".to_owned(),
         })
         .collect();
-    let too_many_plan = simple_plan(vec![user_message(1, too_many_blocks)]);
-    let too_many_err = encode_messages_request_with_options(
+    let many_plan = simple_plan(vec![user_message(1, many_blocks)]);
+    let capped_200k = encode_messages_request_with_options(
         &base_config(),
-        &too_many_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+        &many_plan,
+        &EncodeOptions::new().with_image_resolver(&many_resolver),
     )
-    .expect_err("more than 100 images in one request must fail closed");
-    assert!(matches!(too_many_err, AnthropicError::InvalidConfig(_)));
+    .expect("over-cap image history must degrade oldest images to placeholders");
+    let content_200k = capped_200k.body["messages"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content_200k.len(), ANTHROPIC_MAX_REQUEST_IMAGES + 3);
+    for (idx, block) in content_200k.iter().enumerate() {
+        if idx < 3 {
+            assert_eq!(block["type"], "text", "oldest image {idx} should degrade");
+            assert_eq!(
+                block["text"],
+                format!("[image_ref: image/png {}]", oldest_to_newest[idx])
+            );
+        } else {
+            assert_eq!(
+                block["type"], "image",
+                "newest image {idx} should remain native"
+            );
+        }
+    }
 
-    // 3. Empty payload fails closed with EmptyPayload.
-    let empty_plan = simple_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: empty_ref,
-            media_type: "image/gif".to_owned(),
-        }],
-    )]);
-    let empty_err = encode_messages_request_with_options(
-        &base_config(),
-        &empty_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-    )
-    .expect_err("empty image payload must fail closed");
-    assert!(matches!(
-        empty_err,
-        AnthropicError::ImageEncode(ImageEncodeError::EmptyPayload { .. })
-    ));
-
-    // 4. Missing payload degrades cleanly to placeholder text so a deleted blob does not poison a session.
-    let missing_plan = simple_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: missing_ref.clone(),
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let missing_encoded = encode_messages_request_with_options(
-        &base_config(),
-        &missing_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
-    )
-    .expect("missing image blob must fall back to text placeholder");
-    let missing_block = &missing_encoded.body["messages"][0]["content"][0];
-    assert_eq!(missing_block["type"], "text");
-    assert_eq!(
-        missing_block["text"],
-        format!("[image_ref: image/png {missing_ref}]")
+    // 5. A 1M-context model (e.g. claude-opus-4-6) accepts > 100 images natively (up to 600).
+    let mut long_ctx_plan = many_plan;
+    long_ctx_plan.model = "claude-opus-4-6".to_owned();
+    let long_ctx_cfg = AnthropicMessagesConfig::new(
+        DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+        "claude-opus-4-6",
+        ProviderAccountAffinity::new("acct-anthropic-test").unwrap(),
+        SecretHandleId::new("anthropic-api-key").unwrap(),
     );
+    let long_ctx_encoded = encode_messages_request_with_options(
+        &long_ctx_cfg,
+        &long_ctx_plan,
+        &EncodeOptions::new().with_image_resolver(&many_resolver),
+    )
+    .expect("1M-context model must accept > 100 images");
+    let content_1m = long_ctx_encoded.body["messages"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert!(
+        content_1m.iter().all(|block| block["type"] == "image"),
+        "all 103 images must stay native on a 1M-context model"
+    );
+}
 
-    // 5. Tampered SHA-256 content-addressed image fails closed with DigestMismatch.
+#[test]
+fn tampered_image_digest_fails_closed_before_sending() {
+    let tampered_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"expected-bytes"));
+    let mut resolver = InMemoryImagePayloadResolver::new();
+    resolver.insert(tampered_ref.clone(), b"tampered-bytes".to_vec());
+
     let tampered_plan = simple_plan(vec![user_message(
         1,
         vec![ContentBlock::ImageRef {
@@ -1264,34 +1303,17 @@ async fn multimodal_image_ref_rejects_invalid_mime_oversized_empty_missing_tampe
     let tampered_err = encode_messages_request_with_options(
         &base_config(),
         &tampered_plan,
-        &EncodeOptions::new().with_image_resolver(resolver.as_ref()),
+        &EncodeOptions::new().with_image_resolver(&resolver),
     )
     .expect_err("tampered SHA-256 image must fail closed");
     assert!(matches!(
         tampered_err,
         AnthropicError::ImageEncode(ImageEncodeError::DigestMismatch(_))
     ));
-
-    // 6. Unconfigured resolver preserves text placeholder instead of wedging the session.
-    let no_resolver_plan = simple_plan(vec![user_message(
-        1,
-        vec![ContentBlock::ImageRef {
-            blob_ref: valid_ref.clone(),
-            media_type: "image/png".to_owned(),
-        }],
-    )]);
-    let no_resolver_encoded = encode_messages_request_with_options(
-        &base_config(),
-        &no_resolver_plan,
-        &EncodeOptions::new(),
-    )
-    .expect("ImageRef without configured resolver must emit text placeholder");
-    let no_resolver_block = &no_resolver_encoded.body["messages"][0]["content"][0];
-    assert_eq!(no_resolver_block["type"], "text");
-    assert_eq!(
-        no_resolver_block["text"],
-        format!("[image_ref: image/png {valid_ref}]")
-    );
+    assert!(matches!(
+        SdkError::from(tampered_err),
+        SdkError::InvalidArgument(_)
+    ));
 }
 
 #[test]
@@ -1583,7 +1605,8 @@ fn sampling_options_reject_incompatible_model_and_thinking_combinations_before_s
             &plan_45,
             &EncodeOptions::new().with_request_options(&both_temp_and_top_p),
         ),
-        Err(AnthropicError::InvalidConfig(_))
+        Err(AnthropicError::UnsupportedSampling { ref parameter, .. })
+            if parameter == "temperature+top_p"
     ));
 
     // 2. temperature > 1.0 fails closed (Anthropic accepts 0.0..=1.0).
@@ -1596,7 +1619,8 @@ fn sampling_options_reject_incompatible_model_and_thinking_combinations_before_s
             &plan_45,
             &EncodeOptions::new().with_request_options(&high_temp),
         ),
-        Err(AnthropicError::InvalidConfig(_))
+        Err(AnthropicError::UnsupportedSampling { ref parameter, .. })
+            if parameter == "temperature"
     ));
 
     // 3. With extended thinking enabled: temperature != 1, top_p < 0.95, top_k, or
@@ -1608,11 +1632,17 @@ fn sampling_options_reject_incompatible_model_and_thinking_combinations_before_s
         effort: None,
     });
     thinking_cfg.max_tokens = 8_192;
-    for bad_sampling in [
-        SamplingParams::new().with_temperature(0.7).unwrap(),
-        SamplingParams::new().with_top_p(0.9).unwrap(),
-        SamplingParams::new().with_top_k(20).unwrap(),
-        SamplingParams::new().with_max_output_tokens(4_096).unwrap(),
+    for (expected_param, bad_sampling) in [
+        (
+            "temperature",
+            SamplingParams::new().with_temperature(0.7).unwrap(),
+        ),
+        ("top_p", SamplingParams::new().with_top_p(0.9).unwrap()),
+        ("top_k", SamplingParams::new().with_top_k(20).unwrap()),
+        (
+            "max_output_tokens",
+            SamplingParams::new().with_max_output_tokens(4_096).unwrap(),
+        ),
     ] {
         let opts = ModelRequestOptions::new()
             .with_sampling(bad_sampling)
@@ -1623,7 +1653,8 @@ fn sampling_options_reject_incompatible_model_and_thinking_combinations_before_s
                 &plan_45,
                 &EncodeOptions::new().with_request_options(&opts),
             ),
-            Err(AnthropicError::InvalidConfig(_))
+            Err(AnthropicError::UnsupportedSampling { ref parameter, .. })
+                if parameter == expected_param
         ));
     }
     // Valid thinking sampling: temperature=1.0 or top_p=0.98 with max_output_tokens > budget.
@@ -1643,48 +1674,247 @@ fn sampling_options_reject_incompatible_model_and_thinking_combinations_before_s
     )
     .expect("valid thinking sampling must succeed");
 
-    // 4. Claude 4.7+ rejects top_k, temperature != 1.0, and top_p != 0.99 even without thinking.
-    let mut plan_47 = text_plan("Claude 4.7 sampling");
-    plan_47.model = "claude-opus-4-7".to_owned();
-    let cfg_47 = AnthropicMessagesConfig::new(
-        DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
-        "claude-opus-4-7",
-        ProviderAccountAffinity::new("acct-anthropic-test").unwrap(),
-        SecretHandleId::new("anthropic-api-key").unwrap(),
-    );
-    for bad_sampling in [
-        SamplingParams::new().with_temperature(0.5).unwrap(),
-        SamplingParams::new().with_top_p(0.95).unwrap(),
-        SamplingParams::new().with_top_k(16).unwrap(),
-    ] {
-        let opts = ModelRequestOptions::new()
-            .with_sampling(bad_sampling)
-            .unwrap();
-        assert!(matches!(
-            encode_messages_request_with_options(
-                &cfg_47,
-                &plan_47,
-                &EncodeOptions::new().with_request_options(&opts),
+    // 4. Claude 4.7+ AND Claude Mythos Preview require FixedOnly sampling (temperature=1.0 or
+    //    top_p=0.99, no top_k) even without thinking.
+    for fixed_model in ["claude-opus-4-7", "claude-mythos-preview"] {
+        let mut plan_fixed = text_plan("Fixed-only sampling");
+        plan_fixed.model = fixed_model.to_owned();
+        let cfg_fixed = AnthropicMessagesConfig::new(
+            DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+            fixed_model,
+            ProviderAccountAffinity::new("acct-anthropic-test").unwrap(),
+            SecretHandleId::new("anthropic-api-key").unwrap(),
+        );
+        for (expected_param, bad_sampling) in [
+            (
+                "temperature",
+                SamplingParams::new().with_temperature(0.5).unwrap(),
             ),
-            Err(AnthropicError::InvalidConfig(_))
-        ));
+            ("top_p", SamplingParams::new().with_top_p(0.95).unwrap()),
+            ("top_k", SamplingParams::new().with_top_k(16).unwrap()),
+        ] {
+            let opts = ModelRequestOptions::new()
+                .with_sampling(bad_sampling)
+                .unwrap();
+            assert!(matches!(
+                encode_messages_request_with_options(
+                    &cfg_fixed,
+                    &plan_fixed,
+                    &EncodeOptions::new().with_request_options(&opts),
+                ),
+                Err(AnthropicError::UnsupportedSampling { ref parameter, ref model, .. })
+                    if parameter == expected_param && model == fixed_model
+            ));
+        }
+        let ok_temp = ModelRequestOptions::new()
+            .with_sampling(SamplingParams::new().with_temperature(1.0).unwrap())
+            .unwrap();
+        let ok_top_p = ModelRequestOptions::new()
+            .with_sampling(SamplingParams::new().with_top_p(0.99).unwrap())
+            .unwrap();
+        encode_messages_request_with_options(
+            &cfg_fixed,
+            &plan_fixed,
+            &EncodeOptions::new().with_request_options(&ok_temp),
+        )
+        .expect("fixed-only model must accept temperature=1.0");
+        encode_messages_request_with_options(
+            &cfg_fixed,
+            &plan_fixed,
+            &EncodeOptions::new().with_request_options(&ok_top_p),
+        )
+        .expect("fixed-only model must accept top_p=0.99");
     }
-    let ok_47_temp = ModelRequestOptions::new()
-        .with_sampling(SamplingParams::new().with_temperature(1.0).unwrap())
-        .unwrap();
-    let ok_47_top_p = ModelRequestOptions::new()
-        .with_sampling(SamplingParams::new().with_top_p(0.99).unwrap())
-        .unwrap();
-    encode_messages_request_with_options(
-        &cfg_47,
-        &plan_47,
-        &EncodeOptions::new().with_request_options(&ok_47_temp),
-    )
-    .expect("Claude 4.7 must accept temperature=1.0");
-    encode_messages_request_with_options(
-        &cfg_47,
-        &plan_47,
-        &EncodeOptions::new().with_request_options(&ok_47_top_p),
-    )
-    .expect("Claude 4.7 must accept top_p=0.99");
+
+    // 5. API version 2026-10-21 rejects all three sampling parameters regardless of model.
+    let v2026_cfg = base_config().with_anthropic_version("2026-10-21");
+    for (expected_param, sampling) in [
+        (
+            "temperature",
+            SamplingParams::new().with_temperature(1.0).unwrap(),
+        ),
+        ("top_p", SamplingParams::new().with_top_p(0.99).unwrap()),
+        ("top_k", SamplingParams::new().with_top_k(10).unwrap()),
+    ] {
+        let opts = ModelRequestOptions::new().with_sampling(sampling).unwrap();
+        let err = encode_messages_request_with_options(
+            &v2026_cfg,
+            &plan_45,
+            &EncodeOptions::new().with_request_options(&opts),
+        )
+        .expect_err("API version 2026-10-21 must reject all sampling params");
+        assert!(matches!(
+            err,
+            AnthropicError::UnsupportedSampling { ref parameter, .. }
+                if parameter == expected_param
+        ));
+        assert!(matches!(SdkError::from(err), SdkError::InvalidArgument(_)));
+    }
+}
+
+#[tokio::test]
+async fn provider_rejections_convert_to_structured_sdk_provider_rejected() {
+    let http_error = |status: u16, extra_headers: &[(&str, &str)], body: &str| {
+        let mut headers =
+            BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]);
+        for (name, val) in extra_headers {
+            headers.insert((*name).to_owned(), (*val).to_owned());
+        }
+        QueuedBrokerReply::Buffered(Ok(HttpBrokerResponse {
+            status,
+            headers,
+            body: body.as_bytes().to_vec(),
+            final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+            redirect_count: 0,
+        }))
+    };
+    let no_retry_cfg = base_config().with_retry_policy(RetryPolicy::no_retry());
+
+    // 1. HTTP 429 with Retry-After -> ProviderRejected { status: 429, retryable: true, retry_after: Some(4s) }
+    let broker_429 = Arc::new(SequenceMockBroker::new(vec![http_error(
+        429,
+        &[("retry-after", "4")],
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"Too many requests"}}"#,
+    )]));
+    let provider_429 = AnthropicMessagesProvider::new(no_retry_cfg.clone(), broker_429).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let err_429 = provider_429
+        .stream_turn(text_plan("429"), tx)
+        .await
+        .expect_err("429 must fail");
+    assert!(matches!(
+        err_429,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(delay),
+            context_overflow: false,
+            ..
+        } if delay == Duration::from_secs(4)
+    ));
+
+    // 2. HTTP 529 overloaded -> ProviderRejected { status: 529, retryable: true }
+    let broker_529 = Arc::new(SequenceMockBroker::new(vec![http_error(
+        529,
+        &[],
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+    )]));
+    let provider_529 = AnthropicMessagesProvider::new(no_retry_cfg.clone(), broker_529).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let err_529 = provider_529
+        .stream_turn(text_plan("529"), tx)
+        .await
+        .expect_err("529 must fail");
+    assert!(matches!(
+        err_529,
+        SdkError::ProviderRejected {
+            status: 529,
+            retryable: true,
+            retry_after: None,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 3. HTTP 429 with zero quota header -> ProviderRejected { status: 429, retryable: false }
+    let broker_zero = Arc::new(SequenceMockBroker::new(vec![http_error(
+        429,
+        &[("x-ratelimit-limit-requests", "0")],
+        r#"{"type":"error","error":{"type":"rate_limit_error","message":"Zero quota"}}"#,
+    )]));
+    let provider_zero = AnthropicMessagesProvider::new(no_retry_cfg.clone(), broker_zero).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let err_zero = provider_zero
+        .stream_turn(text_plan("429 zero"), tx)
+        .await
+        .expect_err("zero quota 429 must fail");
+    assert!(matches!(
+        err_zero,
+        SdkError::ProviderRejected {
+            status: 429,
+            retryable: false,
+            context_overflow: false,
+            ..
+        }
+    ));
+
+    // 4. HTTP 400 "prompt is too long" -> ProviderRejected { status: 400, retryable: false, context_overflow: true }
+    let broker_overflow = Arc::new(SequenceMockBroker::new(vec![http_error(
+        400,
+        &[],
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+    )]));
+    let provider_overflow =
+        AnthropicMessagesProvider::new(no_retry_cfg.clone(), broker_overflow).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let err_overflow = provider_overflow
+        .stream_turn(text_plan("overflow"), tx)
+        .await
+        .expect_err("prompt overflow must fail");
+    assert!(matches!(
+        err_overflow,
+        SdkError::ProviderRejected {
+            status: 400,
+            retryable: false,
+            retry_after: None,
+            context_overflow: true,
+            ..
+        }
+    ));
+
+    // 5. In-stream SSE overloaded_error / rate_limit_error / api_error / prompt-too-long
+    for (sse_code, sse_msg, exp_status, exp_retryable, exp_overflow) in [
+        (
+            "overloaded_error",
+            "Temporarily overloaded",
+            529u16,
+            true,
+            false,
+        ),
+        (
+            "rate_limit_error",
+            "Rate limited mid-stream",
+            429,
+            true,
+            false,
+        ),
+        ("api_error", "Internal upstream error", 500, true, false),
+        (
+            "invalid_request_error",
+            "prompt is too long: 205000 tokens > 200000 maximum",
+            400,
+            false,
+            true,
+        ),
+    ] {
+        let sse = format!(
+            "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{sse_code}\",\"message\":\"{sse_msg}\"}}}}\n\n"
+        );
+        let broker_sse = Arc::new(SequenceMockBroker::new(vec![QueuedBrokerReply::Stream {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            chunks: vec![Ok(sse.into_bytes())],
+        }]));
+        let provider_sse =
+            AnthropicMessagesProvider::new(no_retry_cfg.clone(), broker_sse).unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let err_sse = provider_sse
+            .stream_turn(text_plan("sse error"), tx)
+            .await
+            .expect_err("SSE error must fail");
+        assert!(
+            matches!(
+                err_sse,
+                SdkError::ProviderRejected {
+                    status,
+                    retryable,
+                    context_overflow,
+                    ..
+                } if status == exp_status
+                    && retryable == exp_retryable
+                    && context_overflow == exp_overflow
+            ),
+            "unexpected SdkError for SSE `{sse_code}`: {err_sse:?}"
+        );
+    }
 }
