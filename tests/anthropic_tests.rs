@@ -2594,6 +2594,26 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     assert!(!message.contains("hunter2"), "{message}");
 }
 
+#[test]
+fn an_endpoint_with_credentials_is_refused() {
+    let validate = |endpoint: &str| {
+        let mut config = default_config();
+        config.endpoint_url = endpoint.to_owned();
+        config.validate()
+    };
+
+    for endpoint in [
+        "https://user:hunter2@llm.example.com/v1/messages",
+        "https://llm.example.com/v1/messages?api_key=hunter2",
+        "https://llm.example.com/v1/messages?beta=true&access%5Ftoken=hunter2",
+    ] {
+        let message = validate(endpoint).unwrap_err().to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+    }
+
+    validate("https://llm.example.com/v1/messages?beta=true").unwrap();
+}
+
 #[tokio::test]
 async fn unknown_stop_reasons_are_reported_as_errors() {
     let cases = [

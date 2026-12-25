@@ -10,6 +10,7 @@ pub use oms_sdk::{
     SystemClock,
 };
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::{error::AnthropicError, thinking::AnthropicEffort};
 
@@ -343,6 +344,7 @@ impl AnthropicMessagesConfig {
                 "endpoint_url must start with https:// or http://".to_owned(),
             ));
         }
+        reject_credentials_in_url(url)?;
         if self.model.trim().is_empty() {
             return Err(AnthropicError::InvalidConfig(
                 "model must not be empty".to_owned(),
@@ -415,6 +417,48 @@ impl AnthropicMessagesConfig {
             encoding_rev: self.encoding_rev.clone(),
         }
     }
+}
+
+/// Refuse an endpoint that contains a password or a key, because the endpoint is stored in
+/// [`ReplayCompatibilityKey`].
+fn reject_credentials_in_url(url: &str) -> Result<(), AnthropicError> {
+    let parsed = Url::parse(url)
+        .map_err(|error| AnthropicError::InvalidConfig(format!("invalid endpoint_url: {error}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AnthropicError::InvalidConfig(
+            "endpoint_url must not contain embedded userinfo".to_owned(),
+        ));
+    }
+
+    if parsed
+        .query_pairs()
+        .any(|(name, _)| is_credential_query_param(&name))
+    {
+        return Err(AnthropicError::InvalidConfig(
+            "endpoint_url must not contain credentials in the query; use a secret handle"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a query parameter with this name can hold a credential.
+///
+/// The end of the name decides, because gateways choose their own prefix, as in `x-api-key`.
+fn is_credential_query_param(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    [
+        "key",
+        "token",
+        "signature",
+        "credential",
+        "secret",
+        "password",
+        "authorization",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
 }
 
 /// Model family of `model`: its name without a release date or `-latest`.
