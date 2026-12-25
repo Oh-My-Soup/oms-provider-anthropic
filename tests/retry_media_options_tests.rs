@@ -32,9 +32,9 @@ use oms_provider_anthropic::{
     ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, AnthropicCacheTtl, AnthropicError,
     AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicThinkingConfig,
     AtomicEpochProvider, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, EXTENDED_CACHE_TTL_BETA,
-    EncodeOptions, EpochSnapshot, FixedClock, ImageEncodeError, ImagePayloadResolver,
-    InMemoryImagePayloadResolver, PROVIDER_MODULE_ID, RetryPolicy, anthropic_max_request_images,
-    anthropic_service_tier, encode_messages_request_with_options,
+    EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA, ImageEncodeError,
+    ImagePayloadResolver, InMemoryImagePayloadResolver, PROVIDER_MODULE_ID, RetryPolicy,
+    anthropic_max_request_images, anthropic_service_tier, encode_messages_request_with_options,
 };
 use oms_provider_support::{ImagePayloadLookup, encode_base64};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -468,6 +468,60 @@ async fn pre_delta_transient_http_408_424_500_502_504_and_non_retryable_headers_
             "status {status} must not be retried"
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_too_long_prompt_is_not_retried_even_when_a_header_asks_for_it() {
+    let headers = BTreeMap::from([("x-should-retry".to_owned(), "true".to_owned())]);
+    let broker = Arc::new(SequenceMockBroker::new(vec![
+        http_status_reply(
+            400,
+            headers,
+            "invalid_request_error",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+        ),
+        sse_text_ok("msg_should_never_run", "unreachable"),
+    ]));
+    let provider = AnthropicMessagesProvider::new(base_config(), broker.clone()).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+    let error = provider
+        .stream_turn(text_plan("too long"), tx)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SdkError::ProviderRejected {
+                status: 400,
+                retryable: false,
+                context_overflow: true,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(broker.captured().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_retry_delay_of_a_broker_rejection_is_honored() {
+    let broker = Arc::new(SequenceMockBroker::new(vec![
+        QueuedBrokerReply::Buffered(Err(SdkError::ProviderRejected {
+            status: 429,
+            retryable: true,
+            retry_after: Some(Duration::from_secs(20)),
+            context_overflow: false,
+            message: "slow down".to_owned(),
+        })),
+        sse_text_ok("msg_after_delay", "ok"),
+    ]));
+    let provider = AnthropicMessagesProvider::new(base_config(), broker).unwrap();
+    let (tx, _rx) = mpsc::channel(8);
+
+    let started = Instant::now();
+    provider.stream_turn(text_plan("wait"), tx).await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(20));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1673,6 +1727,21 @@ fn sampling_options_reject_incompatible_model_and_thinking_combinations_before_s
         &EncodeOptions::new().with_request_options(&ok_thinking_opts),
     )
     .expect("valid thinking sampling must succeed");
+
+    // Interleaved thinking from an extra beta header also lifts the `max_tokens` limit.
+    let small_max_tokens = ModelRequestOptions::new()
+        .with_sampling(SamplingParams::new().with_max_output_tokens(4_096).unwrap())
+        .unwrap();
+    let mut interleaved_cfg = thinking_cfg.clone();
+    interleaved_cfg
+        .extra_betas
+        .push(INTERLEAVED_THINKING_BETA.to_owned());
+    encode_messages_request_with_options(
+        &interleaved_cfg,
+        &plan_45,
+        &EncodeOptions::new().with_request_options(&small_max_tokens),
+    )
+    .expect("the budget may exceed `max_tokens` with interleaved thinking");
 
     // 4. Claude 4.7+ AND Claude Mythos Preview require FixedOnly sampling (temperature=1.0 or
     //    top_p=0.99, no top_k) even without thinking.

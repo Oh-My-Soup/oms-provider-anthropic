@@ -241,7 +241,11 @@ impl From<AnthropicError> for SdkError {
 }
 
 /// Detect Anthropic context-window overflow rejections without misclassifying rate-limit messages.
-fn is_anthropic_context_overflow(status: u16, code: Option<&str>, message: &str) -> bool {
+pub(crate) fn is_anthropic_context_overflow(
+    status: u16,
+    code: Option<&str>,
+    message: &str,
+) -> bool {
     if status == 429 || code == Some("rate_limit_error") {
         return false;
     }

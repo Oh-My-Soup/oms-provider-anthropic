@@ -7,7 +7,7 @@ use oms_provider_support::{ModelRule, find_model_rule};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{AnthropicMessagesConfig, AnthropicThinkingConfig},
+    config::{AnthropicMessagesConfig, AnthropicThinkingConfig, INTERLEAVED_THINKING_BETA},
     encode::{ANTHROPIC_MAX_REQUEST_IMAGES, ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT},
     error::AnthropicError,
 };
@@ -224,6 +224,7 @@ pub(crate) fn validate_sampling_options(
     anthropic_version: &str,
     thinking: Option<&AnthropicThinkingConfig>,
     config_max_tokens: u32,
+    extra_betas: &[String],
     sampling: &SamplingParams,
 ) -> Result<(), AnthropicError> {
     const FLOAT_EPSILON: f64 = 1e-6;
@@ -326,7 +327,11 @@ pub(crate) fn validate_sampling_options(
             ));
         }
         if let Some(budget) = thinking_cfg.budget_tokens {
-            if !thinking_cfg.interleaved {
+            let interleaved = thinking_cfg.interleaved
+                || extra_betas
+                    .iter()
+                    .any(|beta| beta.trim() == INTERLEAVED_THINKING_BETA);
+            if !interleaved {
                 let effective_max_tokens =
                     sampling.max_output_tokens().unwrap_or(config_max_tokens);
                 if effective_max_tokens <= budget {

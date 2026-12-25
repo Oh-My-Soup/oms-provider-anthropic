@@ -40,7 +40,7 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedMessagesRequest,
         encode_messages_request_with_options,
     },
-    error::{AnthropicError, ERROR_FORMAT},
+    error::{AnthropicError, ERROR_FORMAT, is_anthropic_context_overflow},
     keepalive::{
         AnthropicCacheKeepalive, CacheKeepaliveConfig, extract_anthropic_request_id,
         response_has_active_cache_keepalive,
@@ -528,14 +528,22 @@ impl AnthropicMessagesProvider {
             } => {
                 let (provider_code, body_excerpt) =
                     ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+                // `x-should-retry` can mark any status as retryable, but the same prompt is too
+                // long again.
+                let context_overflow =
+                    is_anthropic_context_overflow(status, provider_code.as_deref(), &body_excerpt);
+                let error = AnthropicError::HttpStatus {
+                    status,
+                    provider_code,
+                    body_excerpt,
+                    retryable: !context_overflow,
+                    retry_after,
+                };
+                if context_overflow {
+                    return PreDeltaAttemptOutcome::FatalError(error);
+                }
                 return PreDeltaAttemptOutcome::RetryableError {
-                    error: AnthropicError::HttpStatus {
-                        status,
-                        provider_code,
-                        body_excerpt,
-                        retryable: true,
-                        retry_after,
-                    },
+                    error,
                     emitted_any_delta: false,
                     retry_after,
                 };
@@ -710,6 +718,22 @@ impl AnthropicMessagesProvider {
                 } => {
                     let (provider_code, body_excerpt) =
                         ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+                    // `x-should-retry` can mark any status as retryable, but the same prompt is
+                    // too long again.
+                    let context_overflow = is_anthropic_context_overflow(
+                        status,
+                        provider_code.as_deref(),
+                        &body_excerpt,
+                    );
+                    if context_overflow {
+                        return PreDeltaAttemptOutcome::FatalError(AnthropicError::HttpStatus {
+                            status,
+                            provider_code,
+                            body_excerpt,
+                            retryable: false,
+                            retry_after,
+                        });
+                    }
 
                     if slow_hooks_eligible && (status == 429 || status == 529) {
                         if let Some(ref hooks) = self.slow_mode_hooks {
@@ -855,6 +879,7 @@ fn merge_safe_extra_headers(
         target.insert(key.clone(), value.clone());
     }
 }
+
 #[async_trait]
 impl Provider for AnthropicMessagesProvider {
     fn provider_id(&self) -> &str {

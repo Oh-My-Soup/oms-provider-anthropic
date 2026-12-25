@@ -264,6 +264,7 @@ pub(crate) fn encode_messages_request_internal(
                 &config.anthropic_version,
                 config.thinking.as_ref(),
                 config.max_tokens,
+                &config.extra_betas,
                 sampling,
             )?;
         }

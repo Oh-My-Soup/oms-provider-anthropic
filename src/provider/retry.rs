@@ -70,16 +70,18 @@ pub(super) fn classify_pre_response_broker_error(
 pub(super) fn classify_broker_error_generic<T>(
     sdk_err: SdkError,
 ) -> PreDeltaAttemptOutcome<T, AnthropicError> {
-    let retryable = is_retryable_sdk_error(&sdk_err);
-    let error = AnthropicError::Broker(sdk_err);
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta: false,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
+    if !is_retryable_sdk_error(&sdk_err) {
+        return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(sdk_err));
+    }
+
+    let retry_after = match &sdk_err {
+        SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    PreDeltaAttemptOutcome::RetryableError {
+        error: AnthropicError::Broker(sdk_err),
+        emitted_any_delta: false,
+        retry_after,
     }
 }
 
