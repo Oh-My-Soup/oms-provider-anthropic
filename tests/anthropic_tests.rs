@@ -1514,6 +1514,7 @@ async fn test_9_error_body_scrubbing_and_sse_line_body_bounds() {
             status,
             provider_code,
             body_excerpt,
+            ..
         } => {
             assert_eq!(status, 401);
             assert_eq!(provider_code.as_deref(), Some("authentication_error"));
@@ -1984,6 +1985,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("overloaded_error".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );

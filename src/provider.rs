@@ -5,18 +5,18 @@
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ServiceTier,
+    ProviderEvent, ProviderRequestEnvelope, ProviderRequestPlan, ProviderTurnResult, ServiceTier,
 };
 use oms_provider_support::{
-    ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ResponseBody, RetryPolicy,
-    RetryableHttpOutcome, classify_http_response, evaluate_empty_completion_retry,
-    execute_pre_delta_with_retry,
+    EventGate, ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
+    ResponseBody, RetryPolicy, RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker,
+    classify_http_response, classify_turn_completion, execute_pre_delta_with_retry,
+    run_pre_delta_turn, sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -24,8 +24,8 @@ use tokio::sync::mpsc;
 mod retry;
 
 use self::retry::{
-    SlowModeTurnBudget, classify_broker_error, classify_broker_error_generic,
-    classify_compaction_parse_error, classify_parse_error, sleep_or_receiver_closed,
+    SlowModeTurnBudget, classify_broker_error_generic, classify_compaction_parse_error,
+    classify_parse_error, classify_pre_response_broker_error,
 };
 use crate::{
     compaction::{
@@ -33,8 +33,8 @@ use crate::{
         encode_compaction_request, parse_compaction_response,
     },
     config::{
-        AnthropicAuthMode, AnthropicMessagesConfig, Clock, EpochProvider, LogicalCallIdAllocator,
-        PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
+        AnthropicAuthMode, AnthropicMessagesConfig, Clock, EpochProvider, EpochSnapshot,
+        LogicalCallIdAllocator, PROVIDER_MODULE_ID, StaticEpochProvider, SystemClock,
     },
     encode::{
         ContributionResolver, EncodeOptions, EncodedMessagesRequest,
@@ -45,10 +45,7 @@ use crate::{
         AnthropicCacheKeepalive, CacheKeepaliveConfig, extract_anthropic_request_id,
         response_has_active_cache_keepalive,
     },
-    parse::{
-        AttemptEventSink, MessagesStreamParser, ParseContext, PreparedTurn,
-        parse_messages_body_into_prepared,
-    },
+    parse::{MessagesStreamParser, ParseContext, parse_messages_body_into_gate},
     projection_constraints::compute_projection_constraints,
     quota::{AnthropicQuotaFetcher, ProviderQuotaSnapshot},
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
@@ -264,12 +261,17 @@ impl AnthropicMessagesProvider {
         &self,
         encoded: &EncodedMessagesRequest,
     ) -> Result<HttpBrokerRequest, AnthropicError> {
-        Ok(self.build_http_request_with_slow_override(encoded, None))
+        Ok(self.build_http_request_with_options(
+            encoded,
+            self.epoch_provider.current_epochs(),
+            None,
+        ))
     }
 
-    fn build_http_request_with_slow_override(
+    fn build_http_request_with_options(
         &self,
         encoded: &EncodedMessagesRequest,
+        epochs: EpochSnapshot,
         slow_header_override: Option<bool>,
     ) -> HttpBrokerRequest {
         let mut headers = BTreeMap::new();
@@ -309,6 +311,7 @@ impl AnthropicMessagesProvider {
             headers,
             // Send exact verbatim wire bytes directly without re-serializing through `Value`!
             encoded.body_bytes.clone(),
+            epochs,
         )
     }
 
@@ -317,6 +320,17 @@ impl AnthropicMessagesProvider {
     pub fn build_compaction_http_request(
         &self,
         encoded: &EncodedCompactionRequest,
+    ) -> HttpBrokerRequest {
+        self.build_compaction_http_request_with_epochs(
+            encoded,
+            self.epoch_provider.current_epochs(),
+        )
+    }
+
+    fn build_compaction_http_request_with_epochs(
+        &self,
+        encoded: &EncodedCompactionRequest,
+        epochs: EpochSnapshot,
     ) -> HttpBrokerRequest {
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -340,6 +354,7 @@ impl AnthropicMessagesProvider {
             encoded.endpoint_url.clone(),
             headers,
             encoded.body_bytes.clone(),
+            epochs,
         )
     }
 
@@ -348,8 +363,8 @@ impl AnthropicMessagesProvider {
         url: String,
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
+        epochs: EpochSnapshot,
     ) -> HttpBrokerRequest {
-        let epochs = self.epoch_provider.current_epochs();
         HttpBrokerRequest {
             method: "POST".to_owned(),
             url,
@@ -377,13 +392,16 @@ impl AnthropicMessagesProvider {
     fn build_encode_options<'a>(
         &'a self,
         request_options: Option<&'a ModelRequestOptions>,
+        include_images: bool,
     ) -> EncodeOptions<'a> {
         let mut encode_opts = EncodeOptions::new().with_replay_store(self.replay_store.as_ref());
         if let Some(ref resolver) = self.contribution_resolver {
             encode_opts = encode_opts.with_contribution_resolver(resolver.as_ref());
         }
-        if let Some(ref resolver) = self.image_resolver {
-            encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+        if include_images {
+            if let Some(ref resolver) = self.image_resolver {
+                encode_opts = encode_opts.with_image_resolver(resolver.as_ref());
+            }
         }
         if let Some(req_opts) = request_options {
             encode_opts = encode_opts.with_request_options(req_opts);
@@ -437,7 +455,8 @@ impl AnthropicMessagesProvider {
         &self,
         plan: &ProviderRequestPlan,
     ) -> Result<ProjectionConstraints, AnthropicError> {
-        let encode_opts = self.build_encode_options(None);
+        // Projection constraints only need flat block positions; skip image payload reads/base64.
+        let encode_opts = self.build_encode_options(None, false);
         let encoded = encode_messages_request_with_options(&self.config, plan, &encode_opts)?;
         Ok(compute_projection_constraints(
             &self.config,
@@ -455,8 +474,9 @@ impl AnthropicMessagesProvider {
         plan: &ProviderRequestPlan,
         options: &AnthropicCompactionOptions,
     ) -> Result<AnthropicCompactionResult, AnthropicError> {
-        let encode_opts = self.build_encode_options(options.request_options.as_ref());
+        let encode_opts = self.build_encode_options(options.request_options.as_ref(), true);
         let encoded = encode_compaction_request(&self.config, plan, &encode_opts, options)?;
+        let epochs = self.epoch_provider.current_epochs();
         let policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
 
@@ -469,7 +489,7 @@ impl AnthropicMessagesProvider {
                     tokio::time::sleep(delay).await;
                 }
             },
-            |_attempt_number| self.execute_compaction_attempt(plan, &encoded, &policy),
+            |_attempt_number| self.execute_compaction_attempt(plan, &encoded, epochs),
         )
         .await
         .map_err(|retry_err| match retry_err {
@@ -484,9 +504,9 @@ impl AnthropicMessagesProvider {
         &self,
         plan: &ProviderRequestPlan,
         encoded: &EncodedCompactionRequest,
-        policy: &RetryPolicy,
+        epochs: EpochSnapshot,
     ) -> PreDeltaAttemptOutcome<AnthropicCompactionResult, AnthropicError> {
-        let http_req = self.build_compaction_http_request(encoded);
+        let http_req = self.build_compaction_http_request_with_epochs(encoded, epochs);
         let response = match self.http_broker.execute_http_stream(http_req).await {
             Ok(resp) => resp,
             Err(sdk_err) => return classify_broker_error_generic(sdk_err),
@@ -497,7 +517,7 @@ impl AnthropicMessagesProvider {
         self.observe_response_headers(&response.headers, is_success);
 
         let http_outcome =
-            classify_http_response(status, &response.headers, self.clock.now_unix_ms(), policy);
+            classify_http_response(status, &response.headers, self.clock.now_unix_ms());
         let mut body = ResponseBody::new(response);
 
         match http_outcome {
@@ -513,6 +533,8 @@ impl AnthropicMessagesProvider {
                         status,
                         provider_code,
                         body_excerpt,
+                        retryable: true,
+                        retry_after,
                     },
                     emitted_any_delta: false,
                     retry_after,
@@ -525,17 +547,24 @@ impl AnthropicMessagesProvider {
                     status,
                     provider_code,
                     body_excerpt,
+                    retryable: false,
+                    retry_after: None,
                 });
             }
         }
 
+        // Once HTTP 200 has arrived, transport errors must not automatically replay compaction.
         let is_sse = match body.is_sse().await {
             Ok(flag) => flag,
-            Err(sdk_err) => return classify_broker_error_generic(sdk_err),
+            Err(sdk_err) => {
+                return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(sdk_err));
+            }
         };
         let raw_bytes = match body.read_to_end().await {
             Ok(bytes) => bytes,
-            Err(sdk_err) => return classify_broker_error_generic(sdk_err),
+            Err(sdk_err) => {
+                return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(sdk_err));
+            }
         };
 
         match parse_compaction_response(
@@ -570,13 +599,15 @@ impl AnthropicMessagesProvider {
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, AnthropicError> {
         options.validate()?;
-        let encode_opts = self.build_encode_options(Some(&options));
+        let encode_opts = self.build_encode_options(Some(&options), true);
         let encoded = encode_messages_request_with_options(&self.config, &plan, &encode_opts)?;
 
+        let epochs = self.epoch_provider.current_epochs();
         let policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
-        let sleep_tx = event_tx.clone();
+        let sleeper = TokioRetrySleeper;
         let slow_budget = SlowModeTurnBudget::default();
+        let latest_report: Mutex<Option<StreamFilterReport>> = Mutex::new(None);
         let slow_hooks_eligible = self.slow_mode_hooks.is_some()
             && match encoded.effective_service_tier {
                 ServiceTier::Slow => true,
@@ -584,43 +615,57 @@ impl AnthropicMessagesProvider {
                 ServiceTier::Fast | ServiceTier::UltraFast => false,
             };
 
-        let prepared = execute_pre_delta_with_retry(
+        let result = run_pre_delta_turn(
             &policy,
             &cancel,
             self.clock.as_ref(),
-            |delay| sleep_or_receiver_closed(delay, sleep_tx.clone()),
-            |_attempt_number| {
+            &sleeper,
+            &event_tx,
+            |retry_err| match retry_err {
+                PreDeltaRetryError::Cancelled => {
+                    AnthropicError::Cancelled("pre-delta retry cancelled".to_owned())
+                }
+                PreDeltaRetryError::Attempt(err) => err,
+            },
+            AnthropicError::from,
+            |_attempt_number, ack_tracker| {
                 self.execute_single_attempt(
                     &plan,
                     &encoded,
-                    &policy,
+                    epochs,
                     slow_hooks_eligible,
                     &slow_budget,
+                    &latest_report,
                     &event_tx,
+                    ack_tracker,
                 )
             },
         )
-        .await
-        .map_err(|retry_err| match retry_err {
-            PreDeltaRetryError::Cancelled => {
-                AnthropicError::Cancelled("pre-delta retry cancelled".to_owned())
-            }
-            PreDeltaRetryError::Attempt(err) => err,
-        })?;
+        .await?;
 
-        self.record_filter_report(prepared.filter_report);
-        prepared.commit(&event_tx).await
+        if let Ok(mut guard) = latest_report.lock() {
+            if let Some(report) = guard.take() {
+                self.record_filter_report(report);
+            }
+        }
+        Ok(result)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single attempt forwards frozen plan, epochs, slow-mode budget, report slot, event sink, and ack tracker"
+    )]
     async fn execute_single_attempt(
         &self,
         plan: &ProviderRequestPlan,
         encoded: &EncodedMessagesRequest,
-        policy: &RetryPolicy,
+        epochs: EpochSnapshot,
         slow_hooks_eligible: bool,
         slow_budget: &SlowModeTurnBudget,
+        latest_report: &Mutex<Option<StreamFilterReport>>,
         event_tx: &mpsc::Sender<ProviderEvent>,
-    ) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
+        ack_tracker: TurnAckTracker,
+    ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AnthropicError> {
         let slow_lane = self.config.account_affinity.as_str();
 
         loop {
@@ -637,7 +682,7 @@ impl AnthropicMessagesProvider {
             };
 
             let http_req =
-                self.build_http_request_with_slow_override(encoded, slow_header_override);
+                self.build_http_request_with_options(encoded, epochs, slow_header_override);
             let sent_slow = http_req
                 .headers
                 .get(ANTHROPIC_USAGE_LIMIT_HEADER)
@@ -645,7 +690,7 @@ impl AnthropicMessagesProvider {
 
             let response = match self.http_broker.execute_http_stream(http_req).await {
                 Ok(resp) => resp,
-                Err(sdk_err) => return classify_broker_error(sdk_err, false),
+                Err(sdk_err) => return classify_pre_response_broker_error(sdk_err),
             };
 
             let status = response.status;
@@ -654,7 +699,7 @@ impl AnthropicMessagesProvider {
             self.observe_response_headers(&response.headers, is_success);
 
             let http_outcome =
-                classify_http_response(status, &response.headers, self.clock.now_unix_ms(), policy);
+                classify_http_response(status, &response.headers, self.clock.now_unix_ms());
             let mut body = ResponseBody::new(response);
 
             match http_outcome {
@@ -693,6 +738,8 @@ impl AnthropicMessagesProvider {
                             status,
                             provider_code,
                             body_excerpt,
+                            retryable: true,
+                            retry_after,
                         },
                         emitted_any_delta: false,
                         retry_after,
@@ -705,6 +752,8 @@ impl AnthropicMessagesProvider {
                         status,
                         provider_code,
                         body_excerpt,
+                        retryable: false,
+                        retry_after: None,
                     });
                 }
             }
@@ -718,11 +767,14 @@ impl AnthropicMessagesProvider {
             };
 
             let replay_store = Some(self.replay_store.as_ref());
-            let mut sink = AttemptEventSink::new(event_tx);
+            let mut sink = EventGate::pre_delta_with_ack(event_tx, ack_tracker.clone());
 
+            // Once HTTP 200 has arrived, transport errors must not automatically replay the turn.
             let is_sse = match body.is_sse().await {
                 Ok(flag) => flag,
-                Err(sdk_err) => return classify_broker_error(sdk_err, sink.emitted_any_delta()),
+                Err(sdk_err) => {
+                    return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(sdk_err));
+                }
             };
 
             let parse_result = if is_sse {
@@ -745,7 +797,9 @@ impl AnthropicMessagesProvider {
                         }
                         Ok(None) => break,
                         Err(sdk_err) => {
-                            return classify_broker_error(sdk_err, sink.emitted_any_delta());
+                            return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(
+                                sdk_err,
+                            ));
                         }
                     }
                 }
@@ -760,7 +814,7 @@ impl AnthropicMessagesProvider {
             } else {
                 match body.read_to_end().await {
                     Ok(json) => {
-                        parse_messages_body_into_prepared(
+                        parse_messages_body_into_gate(
                             &json,
                             &parse_ctx,
                             &self.logical_call_ids,
@@ -771,30 +825,17 @@ impl AnthropicMessagesProvider {
                         .await
                     }
                     Err(sdk_err) => {
-                        return classify_broker_error(sdk_err, sink.emitted_any_delta());
+                        return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(sdk_err));
                     }
                 }
             };
 
             return match parse_result {
-                Ok(prepared) => {
-                    let emitted_any_delta = prepared.emitted_any_delta();
-                    let empty_decision = evaluate_empty_completion_retry(
-                        &prepared.result,
-                        emitted_any_delta,
-                        0,
-                        Duration::ZERO,
-                        policy,
-                        0.0,
-                    );
-                    if empty_decision.should_retry() {
-                        PreDeltaAttemptOutcome::EmptyCompletion {
-                            result: prepared,
-                            emitted_any_delta,
-                        }
-                    } else {
-                        PreDeltaAttemptOutcome::Completed(prepared)
+                Ok((result, filter_report)) => {
+                    if let Ok(mut guard) = latest_report.lock() {
+                        *guard = Some(filter_report);
                     }
+                    classify_turn_completion(result, sink)
                 }
                 Err(err) => classify_parse_error(err, sink.emitted_any_delta()),
             };
@@ -814,7 +855,6 @@ fn merge_safe_extra_headers(
         target.insert(key.clone(), value.clone());
     }
 }
-
 #[async_trait]
 impl Provider for AnthropicMessagesProvider {
     fn provider_id(&self) -> &str {
@@ -841,11 +881,10 @@ impl Provider for AnthropicMessagesProvider {
 
     async fn stream_turn_with_options(
         &self,
-        plan: ProviderRequestPlan,
-        options: ModelRequestOptions,
+        envelope: ProviderRequestEnvelope,
         event_tx: mpsc::Sender<ProviderEvent>,
     ) -> Result<ProviderTurnResult, SdkError> {
-        self.stream_turn_with_options_typed(plan, options, event_tx)
+        self.stream_turn_with_options_typed(envelope.plan, envelope.options, event_tx)
             .await
             .map_err(SdkError::from)
     }

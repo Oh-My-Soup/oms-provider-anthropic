@@ -12,6 +12,7 @@ mod parsing;
 use std::{collections::BTreeMap, sync::Arc};
 
 use oms_contracts::{CredentialScope, HttpBrokerRequest, ProviderAccountAffinity};
+use oms_provider_support::classify_http_response;
 use oms_sdk::HttpCredentialBroker;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -612,10 +613,13 @@ impl AnthropicQuotaFetcher {
 
         if !(200..300).contains(&response.status) {
             let (provider_code, body_excerpt) = ERROR_FORMAT.read_http_error(&response.body);
+            let outcome = classify_http_response(response.status, &response.headers, now_unix_ms);
             return Err(AnthropicError::HttpStatus {
                 status: response.status,
                 provider_code,
                 body_excerpt,
+                retryable: outcome.is_retryable(),
+                retry_after: outcome.retry_after(),
             });
         }
 

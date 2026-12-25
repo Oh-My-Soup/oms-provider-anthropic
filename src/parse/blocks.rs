@@ -1,9 +1,10 @@
 //! Content-block ingestion and text-block stream-filter flushing for Anthropic responses.
 
 use oms_contracts::ProviderEvent;
+use oms_provider_support::EventGate;
 use serde_json::{Value, value::RawValue};
 
-use super::{AttemptEventSink, BlockState, PendingToolUse, StreamAccumulator};
+use super::{BlockState, PendingToolUse, StreamAccumulator};
 use crate::{
     config::LogicalCallIdAllocator, error::AnthropicError, replay::VerbatimJson,
     stream_filter::FilteredTextOutput,
@@ -14,7 +15,7 @@ pub(super) async fn apply_filtered_text_to_block(
     index: usize,
     raw_bytes_in: usize,
     filtered: FilteredTextOutput,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AnthropicError> {
     match acc.blocks.entry(index) {
         std::collections::btree_map::Entry::Occupied(mut occ) => {
@@ -47,13 +48,13 @@ pub(super) async fn apply_filtered_text_to_block(
     }
 
     if !filtered.healed_thinking_delta.is_empty() {
-        sink.emit_delta(ProviderEvent::ReasoningDelta {
+        sink.send(ProviderEvent::ReasoningDelta {
             delta: filtered.healed_thinking_delta,
         })
         .await?;
     }
     if !filtered.text_delta.is_empty() {
-        sink.emit_delta(ProviderEvent::TextDelta {
+        sink.send(ProviderEvent::TextDelta {
             delta: filtered.text_delta,
         })
         .await?;
@@ -72,7 +73,7 @@ pub(super) fn discard_active_text_block(acc: &mut StreamAccumulator) {
 pub(super) async fn flush_text_block(
     acc: &mut StreamAccumulator,
     index: usize,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AnthropicError> {
     if acc.is_isolated_refusal() {
         if let Some(BlockState::Text { flushed, .. }) = acc.blocks.get_mut(&index) {
@@ -105,7 +106,7 @@ pub(super) async fn flush_text_block(
 
 pub(super) async fn flush_active_text_block(
     acc: &mut StreamAccumulator,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AnthropicError> {
     if acc.is_isolated_refusal() {
         discard_active_text_block(acc);
@@ -122,7 +123,7 @@ pub(super) async fn ingest_content_block(
     index: usize,
     raw_block_box: Box<RawValue>,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
     is_complete: bool,
 ) -> Result<(), AnthropicError> {
     if acc.is_isolated_refusal() {
@@ -180,7 +181,7 @@ pub(super) async fn ingest_content_block(
                 .map(ToOwned::to_owned);
             if !thinking.is_empty() {
                 acc.filters.observe_thinking(&thinking)?;
-                sink.emit_delta(ProviderEvent::ReasoningDelta {
+                sink.send(ProviderEvent::ReasoningDelta {
                     delta: thinking.clone(),
                 })
                 .await?;

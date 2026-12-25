@@ -691,8 +691,8 @@ async fn slow_mode_and_extended_context_headers_are_opt_in_and_wire_encoded() {
     let (tx_two, _rx_two) = mpsc::channel(16);
     default_provider
         .stream_turn_with_options(
-            plan.clone(),
-            ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+            plan.clone()
+                .with_options(ModelRequestOptions::new().with_service_tier(ServiceTier::Slow)),
             tx_two,
         )
         .await

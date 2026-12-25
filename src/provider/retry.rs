@@ -1,23 +1,14 @@
 //! Per-turn bounded slow-mode retry budget and pre-delta error classification helpers
 //! backing [`super::AnthropicMessagesProvider`].
 
-use std::{
-    future::{Future, poll_fn},
-    pin::pin,
-    sync::Mutex,
-    task::Poll,
-    time::Duration,
-};
+use std::{sync::Mutex, time::Duration};
 
-use oms_contracts::ProviderEvent;
-use oms_provider_support::PreDeltaAttemptOutcome;
+use oms_provider_support::{PendingTurnCommit, PreDeltaAttemptOutcome, is_retryable_sdk_error};
 use oms_sdk::SdkError;
-use tokio::sync::mpsc;
 
 use crate::{
     compaction::AnthropicCompactionResult,
     error::AnthropicError,
-    parse::PreparedTurn,
     slow_mode::{AnthropicSlowModeRetry, MAX_SLOW_MODE_CAPACITY_ATTEMPTS, MAX_SLOW_MODE_WAIT_MS},
 };
 
@@ -30,7 +21,7 @@ struct SlowModeBudgetInner {
 }
 
 /// Turn-scoped hard budget bounding all [`crate::AnthropicSlowModeHooks`] retries and sleep
-/// durations across every outer `execute_pre_delta_with_retry` attempt (`CS-37`).
+/// durations across every outer `run_pre_delta_turn` attempt (`CS-37`).
 #[derive(Debug, Default)]
 pub(super) struct SlowModeTurnBudget {
     inner: Mutex<SlowModeBudgetInner>,
@@ -70,27 +61,16 @@ impl SlowModeTurnBudget {
     }
 }
 
-pub(super) fn classify_broker_error(
+pub(super) fn classify_pre_response_broker_error(
     sdk_err: SdkError,
-    emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
-    let retryable = matches!(sdk_err, SdkError::TimedOut(_) | SdkError::ConnectionLost(_));
-    let error = AnthropicError::Broker(sdk_err);
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
-    }
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, AnthropicError> {
+    classify_broker_error_generic(sdk_err)
 }
 
 pub(super) fn classify_broker_error_generic<T>(
     sdk_err: SdkError,
 ) -> PreDeltaAttemptOutcome<T, AnthropicError> {
-    let retryable = matches!(sdk_err, SdkError::TimedOut(_) | SdkError::ConnectionLost(_));
+    let retryable = is_retryable_sdk_error(&sdk_err);
     let error = AnthropicError::Broker(sdk_err);
     if retryable {
         PreDeltaAttemptOutcome::RetryableError {
@@ -106,7 +86,7 @@ pub(super) fn classify_broker_error_generic<T>(
 pub(super) fn classify_parse_error(
     err: AnthropicError,
     emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, AnthropicError> {
     let retryable_sse_error = matches!(
         &err,
         AnthropicError::ProviderResponseFailed {
@@ -150,23 +130,4 @@ pub(super) fn classify_compaction_parse_error(
     } else {
         PreDeltaAttemptOutcome::FatalError(err)
     }
-}
-
-pub(super) async fn sleep_or_receiver_closed(
-    delay: Duration,
-    event_tx: mpsc::Sender<ProviderEvent>,
-) {
-    if delay.is_zero() || event_tx.is_closed() {
-        return;
-    }
-    let mut sleep_fut = pin!(tokio::time::sleep(delay));
-    let mut closed_fut = pin!(event_tx.closed());
-    poll_fn(|cx| {
-        if closed_fut.as_mut().poll(cx).is_ready() || sleep_fut.as_mut().poll(cx).is_ready() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
 }
