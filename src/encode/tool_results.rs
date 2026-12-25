@@ -6,7 +6,7 @@ use oms_contracts::{ContentBlock, LogicalCallId, ProviderCallId, ToolOutcome, To
 use oms_provider_support::{ImagePayloadResolver, order_tool_results, scrub_error_label};
 use serde_json::{Map, Value, json};
 
-use super::encode_image_ref_block;
+use super::{ImageBudget, encode_image_ref_block};
 use crate::{
     cache::EncodedWireBlock,
     error::{AnthropicError, MalformedCorrelationKind},
@@ -169,6 +169,7 @@ pub(super) fn encode_ordered_tool_results(
     call_id_by_logical: &HashMap<LogicalCallId, ProviderCallId>,
     expected_call_order: &[(LogicalCallId, Option<ProviderCallId>)],
     image_resolver: Option<&dyn ImagePayloadResolver>,
+    image_budget: &mut ImageBudget,
 ) -> Result<Vec<EncodedWireBlock>, AnthropicError> {
     let ordered = order_tool_results(results, call_id_by_logical, expected_call_order).map_err(
         |missing| AnthropicError::MalformedNativeCorrelation {
@@ -185,7 +186,8 @@ pub(super) fn encode_ordered_tool_results(
 
     let mut encoded_blocks = Vec::with_capacity(ordered.len());
     for (native_id, result) in ordered {
-        let (content_value, is_error) = encode_tool_outcome_wire(&result.outcome, image_resolver)?;
+        let (content_value, is_error) =
+            encode_tool_outcome_wire(&result.outcome, image_resolver, image_budget)?;
         let mut block = Map::new();
         block.insert("type".to_owned(), Value::String("tool_result".to_owned()));
         block.insert(
@@ -204,13 +206,17 @@ pub(super) fn encode_ordered_tool_results(
 fn encode_tool_outcome_wire(
     outcome: &ToolOutcome,
     image_resolver: Option<&dyn ImagePayloadResolver>,
+    image_budget: &mut ImageBudget,
 ) -> Result<(Value, bool), AnthropicError> {
+    // Anthropic's Messages API rejects non-text blocks inside error tool_results
+    // ("all content must be type `text` if `is_error` is true"), so only non-error
+    // completed tool outputs emit structured image blocks when a resolver is present.
     if let ToolOutcome::Completed { output } = outcome {
         let has_images = output
             .content_blocks
             .iter()
             .any(|block| matches!(block, ContentBlock::ImageRef { .. }));
-        if has_images {
+        if has_images && !output.is_error && image_resolver.is_some() {
             let mut content_blocks: Vec<Value> = Vec::new();
             for block in &output.content_blocks {
                 match block {
@@ -227,6 +233,7 @@ fn encode_tool_outcome_wire(
                             blob_ref,
                             media_type,
                             image_resolver,
+                            image_budget,
                         )?);
                     }
                     ContentBlock::ArtifactRef {
@@ -251,10 +258,7 @@ fn encode_tool_outcome_wire(
                     | ContentBlock::ToolResult(_) => {}
                 }
             }
-            if content_blocks.is_empty() && output.is_error {
-                content_blocks.push(json!({ "type": "text", "text": "tool execution failed" }));
-            }
-            return Ok((Value::Array(content_blocks), output.is_error));
+            return Ok((Value::Array(content_blocks), false));
         }
     }
 

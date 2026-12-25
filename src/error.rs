@@ -5,7 +5,7 @@ use std::fmt;
 use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
-    ReplayDigestMismatch, UnresolvedContribution, WireCallIdConflict,
+    ReplayDigestMismatch, StreamReceiverClosed, UnresolvedContribution, WireCallIdConflict,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -137,6 +137,12 @@ impl From<ReplayDigestMismatch> for AnthropicError {
     }
 }
 
+impl From<StreamReceiverClosed> for AnthropicError {
+    fn from(_: StreamReceiverClosed) -> Self {
+        Self::StreamReceiverClosed
+    }
+}
+
 impl From<AnthropicError> for SdkError {
     fn from(err: AnthropicError) -> Self {
         match err {
@@ -148,6 +154,7 @@ impl From<AnthropicError> for SdkError {
                 ImageEncodeError::UnsupportedMediaType { .. }
                 | ImageEncodeError::EmptyPayload { .. }
                 | ImageEncodeError::PayloadTooLarge { .. }
+                | ImageEncodeError::NotContentAddressed { .. }
                 | ImageEncodeError::DigestMismatch(_) => Self::InvalidArgument(err.to_string()),
             },
             AnthropicError::Cancelled(msg) => Self::Cancelled(msg),

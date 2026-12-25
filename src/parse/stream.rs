@@ -2,14 +2,12 @@
 
 use oms_contracts::{ProviderEvent, ProviderTurnResult};
 use oms_provider_support::{
-    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame, SseUtf8Error,
+    EventGate, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseBodyError, SseDecoder, SseFrame,
+    SseUtf8Error,
 };
 use tokio::sync::mpsc;
 
-use super::{
-    AttemptEventSink, ParseContext, PreparedTurn, StreamAccumulator, finalize_turn,
-    process_sse_frame,
-};
+use super::{ParseContext, StreamAccumulator, finalize_turn, process_sse_frame};
 use crate::{config::LogicalCallIdAllocator, error::AnthropicError, replay::ReplayPayloadStore};
 
 /// Parser for a stream that arrives in chunks of any size.
@@ -28,7 +26,7 @@ impl MessagesStreamParser {
         chunk: &[u8],
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        sink: &mut AttemptEventSink<'_>,
+        sink: &mut EventGate<'_>,
     ) -> Result<bool, AnthropicError> {
         self.decoder.push(chunk);
         while !self.done {
@@ -40,15 +38,14 @@ impl MessagesStreamParser {
         Ok(self.done)
     }
 
-    /// Parse a last frame without an end, and finalize into a [`PreparedTurn`] without
-    /// yet flushing deferred terminal events downstream.
+    /// Parse a last frame without an end, and finalize into a [`ProviderTurnResult`].
     pub(crate) async fn finish(
         mut self,
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
         replay_store: Option<&dyn ReplayPayloadStore>,
-        sink: &mut AttemptEventSink<'_>,
-    ) -> Result<PreparedTurn, AnthropicError> {
+        sink: &mut EventGate<'_>,
+    ) -> Result<ProviderTurnResult, AnthropicError> {
         if !self.done {
             if let Some(frame) = self.decoder.finish().map_err(utf8_error)? {
                 self.process_frame(&frame, ctx, id_alloc, sink).await?;
@@ -65,7 +62,7 @@ impl MessagesStreamParser {
                     .to_owned(),
             ));
         }
-        finalize_turn(self.acc, ctx, replay_store, sink)
+        finalize_turn(self.acc, ctx, replay_store, sink).await
     }
 
     async fn process_frame(
@@ -73,7 +70,7 @@ impl MessagesStreamParser {
         frame: &SseFrame<'_>,
         ctx: &ParseContext,
         id_alloc: &LogicalCallIdAllocator,
-        sink: &mut AttemptEventSink<'_>,
+        sink: &mut EventGate<'_>,
     ) -> Result<(), AnthropicError> {
         let length = frame.data.len();
         if length > MAX_SSE_LINE_BYTES {
@@ -108,15 +105,12 @@ pub async fn parse_messages_stream(
             length: sse_bytes.len(),
         }));
     }
-    let mut sink = AttemptEventSink::new(event_tx);
+    let mut sink = EventGate::passthrough(event_tx);
     let mut parser = MessagesStreamParser::default();
     parser
         .push_chunk(sse_bytes, ctx, id_alloc, &mut sink)
         .await?;
-    let prepared = parser
-        .finish(ctx, id_alloc, replay_store, &mut sink)
-        .await?;
-    prepared.commit(event_tx).await
+    parser.finish(ctx, id_alloc, replay_store, &mut sink).await
 }
 
 fn limit_error(error: SseBodyError) -> AnthropicError {

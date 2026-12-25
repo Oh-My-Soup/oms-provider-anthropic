@@ -8,7 +8,7 @@ use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderEvent,
     ProviderFinishReason, ProviderTurnResult, ReplayCompatibilityKey, ToolCallSpec, TurnId,
 };
-use oms_provider_support::scrub_error_label;
+use oms_provider_support::{EventGate, scrub_error_label};
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -24,14 +24,12 @@ use crate::{
     },
 };
 
-mod event_sink;
 mod finish;
 mod replay_attachments;
 mod stream;
 mod tool_calls;
 mod usage;
 
-pub(crate) use event_sink::{AttemptEventSink, PreparedTurn};
 use finish::{
     aborted_stop_reason, build_refusal_diagnostic, build_verbatim_thinking_json,
     determine_finish_reason, json_value_kind,
@@ -138,7 +136,7 @@ async fn process_sse_frame(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<bool, AnthropicError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -181,11 +179,11 @@ async fn process_sse_frame(
                     acc.usage.ingest(usage);
                 }
             }
-            ensure_acknowledged(acc, ctx, sink)?;
+            ensure_acknowledged(acc, ctx, sink).await?;
         }
 
         "content_block_start" => {
-            ensure_acknowledged(acc, ctx, sink)?;
+            ensure_acknowledged(acc, ctx, sink).await?;
             // Capture the EXACT raw JSON substring of `content_block` without reformatting!
             let env: ContentBlockStartEnvelope =
                 serde_json::from_str(trimmed).map_err(|error| {
@@ -211,7 +209,7 @@ async fn process_sse_frame(
         }
 
         "content_block_delta" => {
-            ensure_acknowledged(acc, ctx, sink)?;
+            ensure_acknowledged(acc, ctx, sink).await?;
             let index = payload
                 .get("index")
                 .and_then(Value::as_u64)
@@ -243,7 +241,7 @@ async fn process_sse_frame(
                         }
                     }
                     if !piece.is_empty() {
-                        sink.emit_delta(ProviderEvent::TextDelta {
+                        sink.send(ProviderEvent::TextDelta {
                             delta: piece.to_owned(),
                         })
                         .await?;
@@ -275,7 +273,7 @@ async fn process_sse_frame(
                         }
                     }
                     if !piece.is_empty() {
-                        sink.emit_delta(ProviderEvent::ReasoningDelta {
+                        sink.send(ProviderEvent::ReasoningDelta {
                             delta: piece.to_owned(),
                         })
                         .await?;
@@ -314,7 +312,7 @@ async fn process_sse_frame(
                             tu.input_buf.push_str(partial);
                             let logical_id = tu.logical_call_id;
                             if !partial.is_empty() {
-                                sink.emit_delta(ProviderEvent::ToolCallArgumentsDelta {
+                                sink.send(ProviderEvent::ToolCallArgumentsDelta {
                                     logical_call_id: logical_id,
                                     delta_json: partial.to_owned(),
                                 })
@@ -348,7 +346,7 @@ async fn process_sse_frame(
         }
 
         "message_delta" => {
-            ensure_acknowledged(acc, ctx, sink)?;
+            ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(delta) = payload.get("delta") {
                 match delta {
                     Value::Null => {}
@@ -421,20 +419,17 @@ pub async fn parse_messages_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AnthropicError> {
-    let mut sink = AttemptEventSink::new(event_tx);
-    let prepared =
-        parse_messages_body_into_prepared(json_bytes, ctx, id_alloc, replay_store, &mut sink)
-            .await?;
-    prepared.commit(event_tx).await
+    let mut sink = EventGate::passthrough(event_tx);
+    parse_messages_body_into_gate(json_bytes, ctx, id_alloc, replay_store, &mut sink).await
 }
 
-pub(crate) async fn parse_messages_body_into_prepared(
+pub(crate) async fn parse_messages_body_into_gate(
     json_bytes: &[u8],
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    sink: &mut AttemptEventSink<'_>,
-) -> Result<PreparedTurn, AnthropicError> {
+    sink: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, AnthropicError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(AnthropicError::MalformedResponse(format!(
             "Anthropic JSON body length {} exceeds maximum allowed {} bytes",
@@ -459,7 +454,7 @@ pub(crate) async fn parse_messages_body_into_prepared(
         ..StreamAccumulator::default()
     };
 
-    ensure_acknowledged(&mut acc, ctx, sink)?;
+    ensure_acknowledged(&mut acc, ctx, sink).await?;
 
     if let Some(ref usage_val) = env.usage {
         acc.usage.ingest(usage_val);
@@ -471,7 +466,7 @@ pub(crate) async fn parse_messages_body_into_prepared(
         }
     }
 
-    finalize_turn(acc, ctx, replay_store, sink)
+    finalize_turn(acc, ctx, replay_store, sink).await
 }
 
 async fn ingest_content_block(
@@ -479,7 +474,7 @@ async fn ingest_content_block(
     index: usize,
     raw_block_box: Box<RawValue>,
     id_alloc: &LogicalCallIdAllocator,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
     is_complete: bool,
 ) -> Result<(), AnthropicError> {
     let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|error| {
@@ -495,7 +490,7 @@ async fn ingest_content_block(
                 .unwrap_or("")
                 .to_owned();
             if !initial_text.is_empty() {
-                sink.emit_delta(ProviderEvent::TextDelta {
+                sink.send(ProviderEvent::TextDelta {
                     delta: initial_text.clone(),
                 })
                 .await?;
@@ -516,7 +511,7 @@ async fn ingest_content_block(
                 .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
             if !thinking.is_empty() {
-                sink.emit_delta(ProviderEvent::ReasoningDelta {
+                sink.send(ProviderEvent::ReasoningDelta {
                     delta: thinking.clone(),
                 })
                 .await?;
@@ -644,12 +639,12 @@ async fn ingest_content_block(
     Ok(())
 }
 
-fn finalize_turn(
+async fn finalize_turn(
     acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    sink: &mut AttemptEventSink<'_>,
-) -> Result<PreparedTurn, AnthropicError> {
+    sink: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, AnthropicError> {
     let usage = acc.usage.to_token_usage();
     let has_usage = acc.usage.seen;
 
@@ -668,12 +663,13 @@ fn finalize_turn(
             &acc.blocks,
         );
 
-        let mut terminal_events = vec![ProviderEvent::RefusalDiagnostic {
+        sink.send(ProviderEvent::RefusalDiagnostic {
             message: diagnostic_msg,
             provider_code: Some(provider_code),
-        }];
+        })
+        .await?;
         if has_usage {
-            terminal_events.push(ProviderEvent::UsageUpdate(usage));
+            sink.send(ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -689,8 +685,8 @@ fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        terminal_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(sink.take_prepared(result, terminal_events));
+        sink.send(ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     // ------------------------------------------------------------------------
@@ -722,9 +718,8 @@ fn finalize_turn(
             }
         }
 
-        let mut terminal_events = Vec::new();
         if has_usage {
-            terminal_events.push(ProviderEvent::UsageUpdate(usage));
+            sink.send(ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -736,8 +731,8 @@ fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        terminal_events.push(ProviderEvent::Completed(result.clone()));
-        return Ok(sink.take_prepared(result, terminal_events));
+        sink.send(ProviderEvent::Completed(result.clone())).await?;
+        return Ok(result);
     }
 
     // ------------------------------------------------------------------------
@@ -907,14 +902,14 @@ fn finalize_turn(
         }
     }
 
-    // Batch passed B4 validation: collect terminal events in canonical order.
-    let mut terminal_events: Vec<ProviderEvent> = Vec::new();
+    // Batch passed B4 validation: emit terminal events in canonical order through EventGate.
     for spec in &tool_calls {
-        terminal_events.push(ProviderEvent::ToolCallProposed(spec.clone()));
+        sink.send(ProviderEvent::ToolCallProposed(spec.clone()))
+            .await?;
     }
 
     if has_usage {
-        terminal_events.push(ProviderEvent::UsageUpdate(usage));
+        sink.send(ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     // Build and persist durable ReplayAttachments (SignedBlock, NativeCompaction, CorrelationMetadata).
@@ -927,7 +922,8 @@ fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        terminal_events.push(ProviderEvent::ReplayAttachmentProduced(att.clone()));
+        sink.send(ProviderEvent::ReplayAttachmentProduced(att.clone()))
+            .await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.stop_reason.as_deref());
@@ -942,18 +938,22 @@ fn finalize_turn(
         continuation: None,
     };
 
-    terminal_events.push(ProviderEvent::Completed(result.clone()));
-    Ok(sink.take_prepared(result, terminal_events))
+    sink.send(ProviderEvent::Completed(result.clone())).await?;
+    Ok(result)
 }
 
-fn ensure_acknowledged(
+async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    sink: &mut AttemptEventSink<'_>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AnthropicError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        sink.record_acknowledged(acc.response_id.clone(), ctx.now_unix_ms)?;
+        sink.send(ProviderEvent::RequestAcknowledged {
+            response_id: acc.response_id.clone(),
+            acknowledged_at_unix_ms: ctx.now_unix_ms,
+        })
+        .await?;
     }
     Ok(())
 }
