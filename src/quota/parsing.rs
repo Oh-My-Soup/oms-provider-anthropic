@@ -428,10 +428,18 @@ pub(super) fn slugify_ascii(input: &str) -> String {
 }
 
 fn parse_u64_header(headers: &BTreeMap<String, String>, name: &str) -> Option<u64> {
-    find_header_case_insensitive(headers, name)?
-        .trim()
-        .parse::<u64>()
-        .ok()
+    let trimmed = find_header_case_insensitive(headers, name)?.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn parse_ascii_digits_u32(slice: &str) -> Option<u32> {
+    if slice.is_empty() || !slice.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    slice.parse::<u32>().ok()
 }
 
 fn parse_f64_header(headers: &BTreeMap<String, String>, name: &str) -> Option<f64> {
@@ -459,7 +467,8 @@ pub(super) fn parse_timestamp_unix_ms(raw: &str) -> Option<u64> {
         return None;
     }
 
-    if let Ok(epoch) = trimmed.parse::<u64>() {
+    if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        let epoch = trimmed.parse::<u64>().ok()?;
         if epoch == 0 {
             return None;
         }
@@ -488,12 +497,12 @@ fn parse_rfc3339_unix_ms(input: &str) -> Option<u64> {
         return None;
     }
 
-    let year = input.get(0..4)?.parse::<i64>().ok()?;
-    let month = input.get(5..7)?.parse::<u32>().ok()?;
-    let day = input.get(8..10)?.parse::<u32>().ok()?;
-    let hour = input.get(11..13)?.parse::<u32>().ok()?;
-    let minute = input.get(14..16)?.parse::<u32>().ok()?;
-    let second = input.get(17..19)?.parse::<u32>().ok()?;
+    let year = i64::from(parse_ascii_digits_u32(input.get(0..4)?)?);
+    let month = parse_ascii_digits_u32(input.get(5..7)?)?;
+    let day = parse_ascii_digits_u32(input.get(8..10)?)?;
+    let hour = parse_ascii_digits_u32(input.get(11..13)?)?;
+    let minute = parse_ascii_digits_u32(input.get(14..16)?)?;
+    let second = parse_ascii_digits_u32(input.get(17..19)?)?;
 
     if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
         return None;
@@ -532,15 +541,15 @@ fn parse_rfc3339_unix_ms(input: &str) -> Option<u64> {
         if rest.as_bytes().get(3) != Some(&b':') {
             return None;
         }
-        let off_hour = rest.get(1..3)?.parse::<i64>().ok()?;
-        let off_min = rest.get(4..6)?.parse::<i64>().ok()?;
+        let off_hour = parse_ascii_digits_u32(rest.get(1..3)?)?;
+        let off_min = parse_ascii_digits_u32(rest.get(4..6)?)?;
         if off_hour > 23 || off_min > 59 {
             return None;
         }
         sign.checked_mul(
-            off_hour
+            i64::from(off_hour)
                 .checked_mul(3_600)?
-                .checked_add(off_min.checked_mul(60)?)?,
+                .checked_add(i64::from(off_min).checked_mul(60)?)?,
         )?
     } else {
         return None;
@@ -633,5 +642,43 @@ mod tests {
         assert_eq!(parse_timestamp_unix_ms("2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_timestamp_unix_ms("2025-13-01T00:00:00Z"), None);
         assert_eq!(parse_timestamp_unix_ms("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn rfc3339_timestamp_parser_rejects_signed_or_non_digit_fields_and_supports_negative_offsets() {
+        for malformed in [
+            "2024-02-29T12:30:45+-1:-5",
+            "2024-02-29T12:30:45++1:+5",
+            "2024-02-29T12:30:45+01:-5",
+            "2024-02-29T12:30:45+01:+5",
+            "2024-02-29T12:30:45-01:-5",
+            "2024-+2-+9T+1:+2:+3Z",
+            "+202-02-29T12:30:45Z",
+            "-202-02-29T12:30:45Z",
+            "2024-02-29T+1:30:45Z",
+            "2024-02-29T12:+3:45Z",
+            "2024-02-29T12:30:+5Z",
+            "2024-02-29T12:30:45.+5Z",
+            "2024-02-29T12:30:45.Z",
+            "2024-02-29T12:30:45+24:00",
+            "2024-02-29T12:30:45+00:60",
+            "+1780405800",
+            "-1780405800",
+        ] {
+            assert_eq!(
+                parse_timestamp_unix_ms(malformed),
+                None,
+                "malformed timestamp must fail closed: {malformed}"
+            );
+        }
+
+        assert_eq!(
+            parse_timestamp_unix_ms("2024-02-29T07:00:45-05:30"),
+            Some(1_709_209_845_000)
+        );
+        assert_eq!(
+            parse_timestamp_unix_ms("2024-02-29 12:30:45z"),
+            Some(1_709_209_845_000)
+        );
     }
 }

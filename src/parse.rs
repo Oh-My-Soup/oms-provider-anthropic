@@ -63,6 +63,7 @@ enum BlockState {
     Text {
         text: String,
         healed_thinking: String,
+        raw_bytes_in: usize,
         was_healed: bool,
         flushed: bool,
     },
@@ -246,15 +247,18 @@ async fn process_sse_frame(
                 ));
             };
             let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+            if acc.active_text_block_index.is_some() && acc.active_text_block_index != Some(index) {
+                flush_active_text_block(acc, sink).await?;
+            }
             match delta_type {
                 "text_delta" => {
                     let piece = delta.get("text").and_then(Value::as_str).unwrap_or("");
-                    if acc.active_text_block_index != Some(index) {
-                        flush_active_text_block(acc, sink).await?;
+                    if matches!(acc.blocks.get(&index), None | Some(BlockState::Text { .. })) {
                         acc.active_text_block_index = Some(index);
+                        let filtered = acc.filters.filter_text_delta(piece)?;
+                        apply_filtered_text_to_block(acc, index, piece.len(), filtered, sink)
+                            .await?;
                     }
-                    let filtered = acc.filters.filter_text_delta(piece)?;
-                    apply_filtered_text_to_block(acc, index, filtered, sink).await?;
                 }
 
                 "thinking_delta" => {
@@ -650,9 +654,11 @@ fn finalize_turn(
             BlockState::Text {
                 text,
                 healed_thinking,
+                raw_bytes_in,
                 was_healed,
                 ..
             } => {
+                let healed = was_healed || raw_bytes_in != text.len();
                 if !healed_thinking.is_empty() {
                     assistant_content.push(ContentBlock::Reasoning {
                         text: healed_thinking,
@@ -660,7 +666,7 @@ fn finalize_turn(
                     });
                 }
                 if !text.is_empty() {
-                    layout.push(if was_healed || text.trim().is_empty() {
+                    layout.push(if healed || text.trim().is_empty() {
                         // Either the encoder omits whitespace-only text, or StreamMarkupHealer
                         // modified this text block relative to raw wire bytes so any *later*
                         // signed block must not assume identical bytes (all earlier signed
@@ -670,7 +676,7 @@ fn finalize_turn(
                         content_layout(&text_block(&text))?
                     });
                     assistant_content.push(ContentBlock::Text { text });
-                } else if was_healed {
+                } else if healed {
                     layout.push(AnthropicReplyBlock::Omitted);
                 }
             }

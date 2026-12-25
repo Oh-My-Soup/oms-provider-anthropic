@@ -174,6 +174,8 @@ pub struct EncodedMessagesRequest {
     /// Additional non-credential HTTP headers required for this request (e.g.
     /// `anthropic-usage-limit: slow` when `/slow` is active).
     pub extra_headers: BTreeMap<String, String>,
+    /// Effective resolved [`ServiceTier`] applied to the wire request.
+    pub(crate) effective_service_tier: ServiceTier,
     /// Projection digest covering all messages in `plan.messages`.
     pub next_projection_digest: ContentDigest,
     /// Digest of `system`, `tools` and all messages of the request without cache breakpoints.
@@ -699,6 +701,7 @@ pub(crate) fn encode_messages_request_internal(
         cache_plan,
         required_betas,
         extra_headers,
+        effective_service_tier,
         next_projection_digest,
         prefix_digest,
         covered_entries,

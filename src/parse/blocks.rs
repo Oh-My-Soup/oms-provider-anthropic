@@ -12,6 +12,7 @@ use crate::{
 pub(super) async fn apply_filtered_text_to_block(
     acc: &mut StreamAccumulator,
     index: usize,
+    raw_bytes_in: usize,
     filtered: FilteredTextOutput,
     sink: &mut AttemptEventSink<'_>,
 ) -> Result<(), AnthropicError> {
@@ -20,19 +21,25 @@ pub(super) async fn apply_filtered_text_to_block(
             if let BlockState::Text {
                 text,
                 healed_thinking,
+                raw_bytes_in: block_raw_bytes_in,
                 was_healed,
-                ..
+                flushed,
             } = occ.get_mut()
             {
                 text.push_str(&filtered.text_delta);
                 healed_thinking.push_str(&filtered.healed_thinking_delta);
+                *block_raw_bytes_in = block_raw_bytes_in.saturating_add(raw_bytes_in);
                 *was_healed |= filtered.modified;
+                if raw_bytes_in > 0 {
+                    *flushed = false;
+                }
             }
         }
         std::collections::btree_map::Entry::Vacant(vac) => {
             vac.insert(BlockState::Text {
                 text: filtered.text_delta.clone(),
                 healed_thinking: filtered.healed_thinking_delta.clone(),
+                raw_bytes_in,
                 was_healed: filtered.modified,
                 flushed: false,
             });
@@ -64,6 +71,9 @@ pub(super) async fn flush_text_block(
         Some(BlockState::Text { flushed: false, .. })
     );
     if !needs_flush {
+        if acc.active_text_block_index == Some(index) {
+            acc.active_text_block_index = None;
+        }
         return Ok(());
     }
     if let Some(BlockState::Text { flushed, .. }) = acc.blocks.get_mut(&index) {
@@ -73,7 +83,7 @@ pub(super) async fn flush_text_block(
         acc.active_text_block_index = None;
     }
     let filtered = acc.filters.flush_text_block()?;
-    apply_filtered_text_to_block(acc, index, filtered, sink).await
+    apply_filtered_text_to_block(acc, index, 0, filtered, sink).await
 }
 
 pub(super) async fn flush_active_text_block(
@@ -98,12 +108,11 @@ pub(super) async fn ingest_content_block(
         AnthropicError::MalformedResponse(format!("invalid content_block JSON: {error}"))
     })?;
 
+    flush_active_text_block(acc, sink).await?;
+
     let block_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
     match block_type {
         "text" => {
-            if acc.active_text_block_index.is_some() && acc.active_text_block_index != Some(index) {
-                flush_active_text_block(acc, sink).await?;
-            }
             let initial_text = parsed
                 .get("text")
                 .and_then(Value::as_str)
@@ -114,6 +123,7 @@ pub(super) async fn ingest_content_block(
                 BlockState::Text {
                     text: String::new(),
                     healed_thinking: String::new(),
+                    raw_bytes_in: 0,
                     was_healed: false,
                     flushed: false,
                 },
@@ -121,7 +131,8 @@ pub(super) async fn ingest_content_block(
             acc.active_text_block_index = Some(index);
             if !initial_text.is_empty() {
                 let filtered = acc.filters.filter_text_delta(&initial_text)?;
-                apply_filtered_text_to_block(acc, index, filtered, sink).await?;
+                apply_filtered_text_to_block(acc, index, initial_text.len(), filtered, sink)
+                    .await?;
             }
             if is_complete {
                 flush_text_block(acc, index, sink).await?;

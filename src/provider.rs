@@ -577,18 +577,12 @@ impl AnthropicMessagesProvider {
         let cancel = CancelSignal::never();
         let sleep_tx = event_tx.clone();
         let slow_budget = SlowModeTurnBudget::default();
-        let request_opted_into_slow = encoded
-            .extra_headers
-            .get(ANTHROPIC_USAGE_LIMIT_HEADER)
-            .is_some_and(|val| val.eq_ignore_ascii_case(ANTHROPIC_SLOW_USAGE_LIMIT));
-        let explicit_fast_tier = matches!(
-            options.service_tier,
-            ServiceTier::Fast | ServiceTier::UltraFast
-        );
         let slow_hooks_eligible = self.slow_mode_hooks.is_some()
-            && (request_opted_into_slow
-                || (self.config.auth_mode == AnthropicAuthMode::OAuthBearer
-                    && !explicit_fast_tier));
+            && match encoded.effective_service_tier {
+                ServiceTier::Slow => true,
+                ServiceTier::Default => self.config.auth_mode == AnthropicAuthMode::OAuthBearer,
+                ServiceTier::Fast | ServiceTier::UltraFast => false,
+            };
 
         let prepared = execute_pre_delta_with_retry(
             &policy,
