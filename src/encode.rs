@@ -217,6 +217,7 @@ pub fn encode_messages_request_with_options(
                 &config.anthropic_version,
                 config.thinking.as_ref(),
                 config.max_tokens,
+                &config.extra_betas,
                 sampling,
             )?;
         }

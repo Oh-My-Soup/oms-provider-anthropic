@@ -26,7 +26,7 @@ use crate::{
         ContributionResolver, EncodeOptions, EncodedMessagesRequest,
         encode_messages_request_with_options,
     },
-    error::{AnthropicError, ERROR_FORMAT},
+    error::{AnthropicError, ERROR_FORMAT, is_anthropic_context_overflow},
     parse::{MessagesStreamParser, ParseContext, parse_messages_body_into_gate},
     projection_constraints::compute_projection_constraints,
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
@@ -303,14 +303,22 @@ impl AnthropicMessagesProvider {
             } => {
                 let (provider_code, body_excerpt) =
                     ERROR_FORMAT.read_http_error(&body.read_error_body().await);
+                // `x-should-retry` can mark any status as retryable, but the same prompt is too
+                // long again.
+                let context_overflow =
+                    is_anthropic_context_overflow(status, provider_code.as_deref(), &body_excerpt);
+                let error = AnthropicError::HttpStatus {
+                    status,
+                    provider_code,
+                    body_excerpt,
+                    retryable: !context_overflow,
+                    retry_after,
+                };
+                if context_overflow {
+                    return PreDeltaAttemptOutcome::FatalError(error);
+                }
                 return PreDeltaAttemptOutcome::RetryableError {
-                    error: AnthropicError::HttpStatus {
-                        status,
-                        provider_code,
-                        body_excerpt,
-                        retryable: true,
-                        retry_after,
-                    },
+                    error,
                     emitted_any_delta: false,
                     retry_after,
                 };
@@ -407,16 +415,18 @@ impl AnthropicMessagesProvider {
 fn classify_pre_response_broker_error(
     sdk_err: SdkError,
 ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AnthropicError> {
-    let retryable = is_retryable_sdk_error(&sdk_err);
-    let error = AnthropicError::Broker(sdk_err);
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta: false,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
+    if !is_retryable_sdk_error(&sdk_err) {
+        return PreDeltaAttemptOutcome::FatalError(AnthropicError::Broker(sdk_err));
+    }
+
+    let retry_after = match &sdk_err {
+        SdkError::ProviderRejected { retry_after, .. } => *retry_after,
+        _ => None,
+    };
+    PreDeltaAttemptOutcome::RetryableError {
+        error: AnthropicError::Broker(sdk_err),
+        emitted_any_delta: false,
+        retry_after,
     }
 }
 
