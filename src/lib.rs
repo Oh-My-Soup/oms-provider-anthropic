@@ -49,10 +49,14 @@ pub use config::{
     DEFAULT_ENCODING_REV, DEFAULT_MAX_TOKENS, DEFAULT_TIMEOUT_MS, EXTENDED_CACHE_TTL_BETA,
     EpochProvider, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA, LEGACY_COMPACTION_BETA,
     LogicalCallIdAllocator, MAX_CACHE_BREAKPOINTS, PROVIDER_MODULE_ID, PROVIDER_VERSION,
-    StaticEpochProvider, SystemClock, model_family,
+    RetryPolicy, StaticEpochProvider, SystemClock, model_family,
 };
 pub use encode::{
-    ContributionResolver, EncodeOptions, EncodedMessagesRequest, InMemoryContributionResolver,
+    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES,
+    ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ContributionResolver, EncodeOptions,
+    EncodedImageBlock, EncodedMessagesRequest, ImageEncodeError, ImagePayloadResolver,
+    InMemoryContributionResolver, InMemoryImagePayloadResolver, anthropic_service_tier,
     compute_projection_digest, effective_model, encode_messages_request,
     encode_messages_request_with_options, encode_tool_descriptor, encode_tool_outcome,
 };
@@ -69,4 +73,4 @@ pub use replay::{
     InMemoryReplayPayloadStore, ReplayPayloadStore, VerbatimJson, VerbatimSignedBlock,
     load_verified_payload, store_verified_payload,
 };
-pub use thinking::AnthropicEffort;
+pub use thinking::{AnthropicEffort, anthropic_max_request_images};

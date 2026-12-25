@@ -28,8 +28,8 @@ use oms_provider_anthropic::{
     EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA,
     InMemoryContributionResolver, InMemoryReplayPayloadStore, LogicalCallIdAllocator,
     MAX_CACHE_BREAKPOINTS, MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, MalformedCorrelationKind,
-    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, encode_messages_request_with_options,
-    encode_tool_outcome, parse_messages_stream,
+    PROVIDER_MODULE_ID, ParseContext, ReplayPayloadStore, RetryPolicy,
+    encode_messages_request_with_options, encode_tool_outcome, parse_messages_stream,
 };
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
 use serde_json::{Value, json};
@@ -1313,7 +1313,11 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
         Ok(sse_ok(err_sse)),
         http_429,
     ]));
-    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let provider = AnthropicMessagesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
 
     let (tx1, _rx1) = mpsc::channel(16);
     let r1 = provider
@@ -1494,7 +1498,11 @@ async fn test_9_error_body_scrubbing_and_sse_line_body_bounds() {
     });
 
     let broker = Arc::new(MockHttpBroker::new(vec![http_401_json, http_502_raw]));
-    let provider = AnthropicMessagesProvider::new(default_config(), broker).unwrap();
+    let provider = AnthropicMessagesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        broker,
+    )
+    .unwrap();
 
     let (tx1, _rx1) = mpsc::channel(8);
     let err1 = provider
@@ -1506,6 +1514,7 @@ async fn test_9_error_body_scrubbing_and_sse_line_body_bounds() {
             status,
             provider_code,
             body_excerpt,
+            ..
         } => {
             assert_eq!(status, 401);
             assert_eq!(provider_code.as_deref(), Some("authentication_error"));
@@ -1671,9 +1680,12 @@ fn streaming_provider(
     let broker = StreamingBroker {
         response: Mutex::new(Some(response)),
     };
-    let provider = AnthropicMessagesProvider::new(default_config(), Arc::new(broker))
-        .unwrap()
-        .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = AnthropicMessagesProvider::new(
+        default_config().with_retry_policy(RetryPolicy::no_retry()),
+        Arc::new(broker),
+    )
+    .unwrap()
+    .with_clock(Arc::new(FixedClock::new(1_700_000_000_000)));
     (provider, sender)
 }
 
@@ -1973,6 +1985,8 @@ async fn json_and_error_bodies_are_read_to_the_end() {
                 status: 503,
                 provider_code: Some("overloaded_error".to_owned()),
                 body_excerpt: "Try again".to_owned(),
+                retryable: true,
+                retry_after: None,
             }),
             "split at {split}"
         );
@@ -2578,6 +2592,26 @@ fn an_endpoint_error_does_not_show_the_endpoint() {
     let message = config.validate().unwrap_err().to_string();
     assert!(message.contains("must start with https://"), "{message}");
     assert!(!message.contains("hunter2"), "{message}");
+}
+
+#[test]
+fn an_endpoint_with_credentials_is_refused() {
+    let validate = |endpoint: &str| {
+        let mut config = default_config();
+        config.endpoint_url = endpoint.to_owned();
+        config.validate()
+    };
+
+    for endpoint in [
+        "https://user:hunter2@llm.example.com/v1/messages",
+        "https://llm.example.com/v1/messages?api_key=hunter2",
+        "https://llm.example.com/v1/messages?beta=true&access%5Ftoken=hunter2",
+    ] {
+        let message = validate(endpoint).unwrap_err().to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+    }
+
+    validate("https://llm.example.com/v1/messages?beta=true").unwrap();
 }
 
 #[tokio::test]

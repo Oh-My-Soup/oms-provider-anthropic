@@ -8,7 +8,7 @@ use oms_contracts::{
     ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, ProviderCallId, ProviderEvent,
     ProviderFinishReason, ProviderTurnResult, ReplayCompatibilityKey, ToolCallSpec, TurnId,
 };
-use oms_provider_support::scrub_error_label;
+use oms_provider_support::{EventGate, scrub_error_label};
 pub use oms_provider_support::{MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, is_sse_response};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -24,11 +24,16 @@ use crate::{
     },
 };
 
+mod finish;
 mod replay_attachments;
 mod stream;
 mod tool_calls;
 mod usage;
 
+use finish::{
+    aborted_stop_reason, build_refusal_diagnostic, build_verbatim_thinking_json,
+    determine_finish_reason, json_value_kind,
+};
 use replay_attachments::build_replay_attachments;
 pub(crate) use stream::MessagesStreamParser;
 pub use stream::parse_messages_stream;
@@ -131,7 +136,7 @@ async fn process_sse_frame(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
 ) -> Result<bool, AnthropicError> {
     let trimmed = data.trim();
     if trimmed.is_empty() {
@@ -174,11 +179,11 @@ async fn process_sse_frame(
                     acc.usage.ingest(usage);
                 }
             }
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, sink).await?;
         }
 
         "content_block_start" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, sink).await?;
             // Capture the EXACT raw JSON substring of `content_block` without reformatting!
             let env: ContentBlockStartEnvelope =
                 serde_json::from_str(trimmed).map_err(|error| {
@@ -200,11 +205,11 @@ async fn process_sse_frame(
                     "content_block_start missing content_block".to_owned(),
                 ));
             };
-            ingest_content_block(acc, index, raw_block_box, id_alloc, event_tx, false).await?;
+            ingest_content_block(acc, index, raw_block_box, id_alloc, sink, false).await?;
         }
 
         "content_block_delta" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, sink).await?;
             let index = payload
                 .get("index")
                 .and_then(Value::as_u64)
@@ -236,12 +241,9 @@ async fn process_sse_frame(
                         }
                     }
                     if !piece.is_empty() {
-                        send_event(
-                            event_tx,
-                            ProviderEvent::TextDelta {
-                                delta: piece.to_owned(),
-                            },
-                        )
+                        sink.send(ProviderEvent::TextDelta {
+                            delta: piece.to_owned(),
+                        })
                         .await?;
                     }
                 }
@@ -271,12 +273,9 @@ async fn process_sse_frame(
                         }
                     }
                     if !piece.is_empty() {
-                        send_event(
-                            event_tx,
-                            ProviderEvent::ReasoningDelta {
-                                delta: piece.to_owned(),
-                            },
-                        )
+                        sink.send(ProviderEvent::ReasoningDelta {
+                            delta: piece.to_owned(),
+                        })
                         .await?;
                     }
                 }
@@ -313,13 +312,10 @@ async fn process_sse_frame(
                             tu.input_buf.push_str(partial);
                             let logical_id = tu.logical_call_id;
                             if !partial.is_empty() {
-                                send_event(
-                                    event_tx,
-                                    ProviderEvent::ToolCallArgumentsDelta {
-                                        logical_call_id: logical_id,
-                                        delta_json: partial.to_owned(),
-                                    },
-                                )
+                                sink.send(ProviderEvent::ToolCallArgumentsDelta {
+                                    logical_call_id: logical_id,
+                                    delta_json: partial.to_owned(),
+                                })
                                 .await?;
                             }
                         }
@@ -350,7 +346,7 @@ async fn process_sse_frame(
         }
 
         "message_delta" => {
-            ensure_acknowledged(acc, ctx, event_tx).await?;
+            ensure_acknowledged(acc, ctx, sink).await?;
             if let Some(delta) = payload.get("delta") {
                 ingest_message_delta(acc, delta)?;
             }
@@ -419,6 +415,17 @@ pub async fn parse_messages_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AnthropicError> {
+    let mut sink = EventGate::passthrough(event_tx);
+    parse_messages_body_into_gate(json_bytes, ctx, id_alloc, replay_store, &mut sink).await
+}
+
+pub(crate) async fn parse_messages_body_into_gate(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    sink: &mut EventGate<'_>,
+) -> Result<ProviderTurnResult, AnthropicError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(AnthropicError::MalformedResponse(format!(
             "Anthropic JSON body length {} exceeds maximum allowed {} bytes",
@@ -443,7 +450,7 @@ pub async fn parse_messages_body(
         ..StreamAccumulator::default()
     };
 
-    ensure_acknowledged(&mut acc, ctx, event_tx).await?;
+    ensure_acknowledged(&mut acc, ctx, sink).await?;
 
     if let Some(ref usage_val) = env.usage {
         acc.usage.ingest(usage_val);
@@ -451,11 +458,11 @@ pub async fn parse_messages_body(
 
     if let Some(raw_blocks) = env.content {
         for (idx, raw_block) in raw_blocks.into_iter().enumerate() {
-            ingest_content_block(&mut acc, idx, raw_block, id_alloc, event_tx, true).await?;
+            ingest_content_block(&mut acc, idx, raw_block, id_alloc, sink, true).await?;
         }
     }
 
-    finalize_turn(acc, ctx, replay_store, event_tx).await
+    finalize_turn(acc, ctx, replay_store, sink).await
 }
 
 async fn ingest_content_block(
@@ -463,7 +470,7 @@ async fn ingest_content_block(
     index: usize,
     raw_block_box: Box<RawValue>,
     id_alloc: &LogicalCallIdAllocator,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
     is_complete: bool,
 ) -> Result<(), AnthropicError> {
     let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|error| {
@@ -479,12 +486,9 @@ async fn ingest_content_block(
                 .unwrap_or("")
                 .to_owned();
             if !initial_text.is_empty() {
-                send_event(
-                    event_tx,
-                    ProviderEvent::TextDelta {
-                        delta: initial_text.clone(),
-                    },
-                )
+                sink.send(ProviderEvent::TextDelta {
+                    delta: initial_text.clone(),
+                })
                 .await?;
             }
             acc.blocks
@@ -503,12 +507,9 @@ async fn ingest_content_block(
                 .filter(|text| !text.is_empty())
                 .map(ToOwned::to_owned);
             if !thinking.is_empty() {
-                send_event(
-                    event_tx,
-                    ProviderEvent::ReasoningDelta {
-                        delta: thinking.clone(),
-                    },
-                )
+                sink.send(ProviderEvent::ReasoningDelta {
+                    delta: thinking.clone(),
+                })
                 .await?;
             }
             acc.blocks.insert(
@@ -638,7 +639,7 @@ async fn finalize_turn(
     acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
 ) -> Result<ProviderTurnResult, AnthropicError> {
     let usage = acc.usage.to_token_usage();
     let has_usage = acc.usage.seen;
@@ -658,17 +659,13 @@ async fn finalize_turn(
             &acc.blocks,
         );
 
-        send_event(
-            event_tx,
-            ProviderEvent::RefusalDiagnostic {
-                message: diagnostic_msg,
-                provider_code: Some(provider_code),
-            },
-        )
+        sink.send(ProviderEvent::RefusalDiagnostic {
+            message: diagnostic_msg,
+            provider_code: Some(provider_code),
+        })
         .await?;
-
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            sink.send(ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -684,7 +681,7 @@ async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        sink.send(ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -718,7 +715,7 @@ async fn finalize_turn(
         }
 
         if has_usage {
-            send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+            sink.send(ProviderEvent::UsageUpdate(usage)).await?;
         }
 
         let result = ProviderTurnResult {
@@ -730,7 +727,7 @@ async fn finalize_turn(
             replay_attachments: Vec::new(),
             continuation: None,
         };
-        send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+        sink.send(ProviderEvent::Completed(result.clone())).await?;
         return Ok(result);
     }
 
@@ -901,13 +898,14 @@ async fn finalize_turn(
         }
     }
 
-    // Batch passed B4 validation: emit ToolCallProposed events in canonical order.
+    // Batch passed B4 validation: emit terminal events in canonical order through EventGate.
     for spec in &tool_calls {
-        send_event(event_tx, ProviderEvent::ToolCallProposed(spec.clone())).await?;
+        sink.send(ProviderEvent::ToolCallProposed(spec.clone()))
+            .await?;
     }
 
     if has_usage {
-        send_event(event_tx, ProviderEvent::UsageUpdate(usage)).await?;
+        sink.send(ProviderEvent::UsageUpdate(usage)).await?;
     }
 
     // Build and persist durable ReplayAttachments (SignedBlock, NativeCompaction, CorrelationMetadata).
@@ -920,11 +918,8 @@ async fn finalize_turn(
         replay_store,
     )?;
     for att in &replay_attachments {
-        send_event(
-            event_tx,
-            ProviderEvent::ReplayAttachmentProduced(att.clone()),
-        )
-        .await?;
+        sink.send(ProviderEvent::ReplayAttachmentProduced(att.clone()))
+            .await?;
     }
 
     let finish_reason = determine_finish_reason(has_host_tool_calls, acc.stop_reason.as_deref());
@@ -939,183 +934,22 @@ async fn finalize_turn(
         continuation: None,
     };
 
-    send_event(event_tx, ProviderEvent::Completed(result.clone())).await?;
+    sink.send(ProviderEvent::Completed(result.clone())).await?;
     Ok(result)
-}
-
-fn build_verbatim_thinking_json(
-    thinking: &str,
-    signature: &str,
-) -> Result<VerbatimJson, AnthropicError> {
-    let thinking_quoted =
-        serde_json::to_string(thinking).map_err(|error| AnthropicError::Json(error.to_string()))?;
-    let sig_quoted = serde_json::to_string(signature)
-        .map_err(|error| AnthropicError::Json(error.to_string()))?;
-    VerbatimJson::from_raw_json(format!(
-        "{{\"type\":\"thinking\",\"thinking\":{thinking_quoted},\"signature\":{sig_quoted}}}"
-    ))
-}
-
-fn build_refusal_diagnostic(
-    stop_reason: Option<&str>,
-    stop_details: Option<&Value>,
-    blocks: &BTreeMap<usize, BlockState>,
-) -> (String, String) {
-    let default_code = stop_reason.unwrap_or("refusal").to_owned();
-    let category = stop_details
-        .and_then(|details| details.get("category"))
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty());
-    let explanation = stop_details
-        .and_then(|details| details.get("explanation"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-
-    let code = category.map_or(default_code, ToOwned::to_owned);
-
-    if let Some(expl) = explanation {
-        let msg = if let Some(cat) = category {
-            format!("Refusal ({cat}): {expl}")
-        } else {
-            format!("Refusal: {expl}")
-        };
-        return (code, msg);
-    }
-
-    // Collect any partial refusal text solely for the isolated diagnostic event (never replay).
-    let partial_text: String = blocks
-        .values()
-        .filter_map(|block| match block {
-            BlockState::Text { text } if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    if !partial_text.is_empty() {
-        return (code, format!("Refusal: {partial_text}"));
-    }
-
-    if stop_reason == Some("sensitive") {
-        (code, "Content flagged by safety filters".to_owned())
-    } else if let Some(cat) = category {
-        (code, format!("Refusal ({cat})"))
-    } else {
-        (code, "Anthropic stream ended with refusal".to_owned())
-    }
-}
-
-const fn json_value_kind(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
-}
-
-/// Non-normal termination reasons (other than refusal/sensitive isolation) that must never
-/// propose or execute tool calls or persist replay attachments.
-fn aborted_stop_reason(stop_reason: Option<&str>) -> Option<ProviderFinishReason> {
-    match stop_reason? {
-        "end_turn"
-        | "stop_sequence"
-        | "compaction"
-        | "pause_turn"
-        | "tool_use"
-        | "max_tokens"
-        | "model_context_window_exceeded"
-        | "refusal"
-        | "sensitive" => None,
-        "cancelled" => Some(ProviderFinishReason::Cancelled),
-        // Unrecognized stop reasons fail closed so abnormal endings are never reported as Stop.
-        _ => Some(ProviderFinishReason::Error),
-    }
-}
-
-fn determine_finish_reason(
-    has_host_tool_calls: bool,
-    stop_reason: Option<&str>,
-) -> ProviderFinishReason {
-    match stop_reason {
-        Some("refusal") => return ProviderFinishReason::Refusal,
-        Some("sensitive") => return ProviderFinishReason::ContentFilter,
-        _ => {}
-    }
-    if let Some(aborted) = aborted_stop_reason(stop_reason) {
-        return aborted;
-    }
-    if has_host_tool_calls {
-        return ProviderFinishReason::ToolCalls;
-    }
-    match stop_reason {
-        Some("tool_use") => ProviderFinishReason::ToolCalls,
-        Some("max_tokens" | "model_context_window_exceeded") => ProviderFinishReason::Length,
-        Some("end_turn" | "stop_sequence" | "compaction" | "pause_turn") | None => {
-            ProviderFinishReason::Stop
-        }
-        // Unrecognized stop reasons fail closed so abnormal endings are never reported as Stop.
-        Some(_) => ProviderFinishReason::Error,
-    }
 }
 
 async fn ensure_acknowledged(
     acc: &mut StreamAccumulator,
     ctx: &ParseContext,
-    event_tx: &mpsc::Sender<ProviderEvent>,
+    sink: &mut EventGate<'_>,
 ) -> Result<(), AnthropicError> {
     if !acc.acknowledged {
         acc.acknowledged = true;
-        send_event(
-            event_tx,
-            ProviderEvent::RequestAcknowledged {
-                response_id: acc.response_id.clone(),
-                acknowledged_at_unix_ms: ctx.now_unix_ms,
-            },
-        )
+        sink.send(ProviderEvent::RequestAcknowledged {
+            response_id: acc.response_id.clone(),
+            acknowledged_at_unix_ms: ctx.now_unix_ms,
+        })
         .await?;
     }
     Ok(())
-}
-
-async fn send_event(
-    event_tx: &mpsc::Sender<ProviderEvent>,
-    event: ProviderEvent,
-) -> Result<(), AnthropicError> {
-    event_tx
-        .send(event)
-        .await
-        .map_err(|_| AnthropicError::StreamReceiverClosed)
-}
-
-#[cfg(test)]
-mod tests {
-    use oms_contracts::ProviderFinishReason;
-
-    use super::determine_finish_reason;
-
-    #[test]
-    fn aborted_and_refusal_stop_reasons_override_host_tool_calls() {
-        for (stop_reason, expected) in [
-            (Some("cancelled"), ProviderFinishReason::Cancelled),
-            (Some("error"), ProviderFinishReason::Error),
-            (Some("guardrail_intervened"), ProviderFinishReason::Error),
-            (Some("content_filtered"), ProviderFinishReason::Error),
-            (Some(""), ProviderFinishReason::Error),
-            (Some("refusal"), ProviderFinishReason::Refusal),
-            (Some("sensitive"), ProviderFinishReason::ContentFilter),
-            (Some("tool_use"), ProviderFinishReason::ToolCalls),
-            (Some("end_turn"), ProviderFinishReason::ToolCalls),
-            (None, ProviderFinishReason::ToolCalls),
-        ] {
-            assert_eq!(
-                determine_finish_reason(true, stop_reason),
-                expected,
-                "has_host_tool_calls=true stop_reason={stop_reason:?}"
-            );
-        }
-    }
 }
