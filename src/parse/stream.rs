@@ -79,7 +79,9 @@ impl MessagesStreamParser {
                     .to_owned(),
             ));
         }
-        flush_active_text_block(&mut self.acc, sink).await?;
+        if !self.acc.is_isolated_refusal() {
+            flush_active_text_block(&mut self.acc, sink).await?;
+        }
         finalize_turn(self.acc, ctx, replay_store, sink)
     }
 

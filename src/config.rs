@@ -12,6 +12,7 @@ pub use oms_sdk::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    endpoint_url::{sanitize_endpoint_for_compatibility_key, validate_endpoint_url},
     error::AnthropicError,
     keepalive::AnthropicCacheKeepaliveMode,
     slow_mode::{AnthropicContextWindow, AnthropicSlowMode},
@@ -412,18 +413,7 @@ impl AnthropicMessagesConfig {
 
     /// Validate structural and security invariants of this configuration.
     pub fn validate(&self) -> Result<(), AnthropicError> {
-        let url = self.endpoint_url.trim();
-        if url.is_empty() {
-            return Err(AnthropicError::InvalidConfig(
-                "endpoint_url must not be empty".to_owned(),
-            ));
-        }
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            // The URL is not shown, because it can contain a password or a key.
-            return Err(AnthropicError::InvalidConfig(
-                "endpoint_url must start with https:// or http://".to_owned(),
-            ));
-        }
+        validate_endpoint_url(&self.endpoint_url, "endpoint_url")?;
         if self.model.trim().is_empty() {
             return Err(AnthropicError::InvalidConfig(
                 "model must not be empty".to_owned(),
@@ -490,7 +480,7 @@ impl AnthropicMessagesConfig {
         ReplayCompatibilityKey {
             provider_impl: PROVIDER_MODULE_ID.to_owned(),
             api_family: ANTHROPIC_MESSAGES_API_FAMILY.to_owned(),
-            endpoint: self.endpoint_url.clone(),
+            endpoint: sanitize_endpoint_for_compatibility_key(&self.endpoint_url),
             account_scope: self.account_affinity.clone(),
             model_compat_class: format!("{}:{}", self.compat_class, model_family(model)),
             encoding_rev: self.encoding_rev.clone(),

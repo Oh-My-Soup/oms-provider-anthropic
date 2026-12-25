@@ -560,7 +560,7 @@ impl AnthropicMessagesProvider {
             .await
     }
 
-    /// Execute a streaming provider turn with Wave 0 [`ModelRequestOptions`] (service tier,
+    /// Execute a streaming provider turn with per-request [`ModelRequestOptions`] (service tier,
     /// cache retention, and sampling parameters) and bounded pre-delta transient HTTP and
     /// empty-completion retries (`R9`, `R13`, `R19`).
     pub async fn stream_turn_with_options_typed(

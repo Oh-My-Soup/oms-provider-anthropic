@@ -35,8 +35,8 @@ pub enum ThinkingLoopAction {
 
 /// Configurable stream filters applied during Anthropic SSE and JSON response parsing.
 ///
-/// Defaults to disabled (`thinking_loop: None`, `markup_healer: None`) for 100% backwards
-/// compatibility with Wave 1 callers.
+/// Defaults to disabled (`thinking_loop: None`, `markup_healer: None`) for backwards
+/// compatibility with callers that do not configure stream filters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnthropicStreamFilterConfig {
     /// Optional degenerate thinking-loop detector configuration.
@@ -48,7 +48,7 @@ pub struct AnthropicStreamFilterConfig {
 }
 
 impl AnthropicStreamFilterConfig {
-    /// Both filters disabled (Wave 1 default).
+    /// Both filters disabled (the default).
     pub const fn disabled() -> Self {
         Self {
             thinking_loop: None,

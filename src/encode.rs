@@ -62,7 +62,7 @@ use tool_results::encode_ordered_tool_results;
 pub use tool_results::encode_tool_outcome;
 
 /// Options controlling Anthropic request encoding (contribution lookup, verbatim replay store,
-/// inline image resolution, Wave 0 [`ModelRequestOptions`], and Wave 2 `/slow` & `/extended-context`
+/// inline image resolution, per-request [`ModelRequestOptions`], and `/slow` & `/extended-context`
 /// overrides).
 #[derive(Default)]
 pub struct EncodeOptions<'a> {
@@ -108,7 +108,7 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
-    /// Attach Wave 0 [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`, `SamplingParams`).
+    /// Attach per-request [`ModelRequestOptions`] (`ServiceTier`, `CacheRetention`, `SamplingParams`).
     pub const fn with_request_options(mut self, request_options: &'a ModelRequestOptions) -> Self {
         self.request_options = Some(request_options);
         self
@@ -127,7 +127,7 @@ impl<'a> EncodeOptions<'a> {
     }
 }
 
-/// Map a Wave 0 [`ServiceTier`] hint onto Anthropic's `service_tier` request field.
+/// Map a [`ServiceTier`] hint onto Anthropic's `service_tier` request field.
 ///
 /// - [`ServiceTier::Default`] -> `None` (omit field; preserve provider default)
 /// - [`ServiceTier::Fast`] and [`ServiceTier::UltraFast`] -> `Some("auto")` (Priority Tier when available)

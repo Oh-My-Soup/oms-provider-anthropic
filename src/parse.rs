@@ -34,7 +34,8 @@ mod tool_calls;
 pub(crate) mod usage;
 
 use blocks::{
-    apply_filtered_text_to_block, flush_active_text_block, flush_text_block, ingest_content_block,
+    apply_filtered_text_to_block, discard_active_text_block, flush_active_text_block,
+    flush_text_block, ingest_content_block,
 };
 pub(crate) use event_sink::{AttemptEventSink, PreparedTurn};
 use finish::{
@@ -124,6 +125,10 @@ impl StreamAccumulator {
             ..Self::default()
         }
     }
+
+    pub(super) fn is_isolated_refusal(&self) -> bool {
+        matches!(self.stop_reason.as_deref(), Some("refusal" | "sensitive"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -197,9 +202,32 @@ async fn process_sse_frame(
                 {
                     acc.response_id = Some(id.to_owned());
                 }
+                if let Some(reason_val) = msg.get("stop_reason") {
+                    match reason_val {
+                        Value::Null => {}
+                        Value::String(reason) => {
+                            acc.stop_reason = Some(reason.clone());
+                        }
+                        other @ (Value::Bool(_)
+                        | Value::Number(_)
+                        | Value::Array(_)
+                        | Value::Object(_)) => {
+                            return Err(AnthropicError::MalformedResponse(format!(
+                                "message_start stop_reason must be a string or null, got {}",
+                                json_value_kind(other)
+                            )));
+                        }
+                    }
+                }
+                if let Some(details) = msg.get("stop_details").filter(|value| !value.is_null()) {
+                    acc.stop_details = Some(details.clone());
+                }
                 if let Some(usage) = msg.get("usage") {
                     acc.usage.ingest(usage);
                 }
+            }
+            if acc.is_isolated_refusal() {
+                discard_active_text_block(acc);
             }
             ensure_acknowledged(acc, ctx, sink)?;
         }
@@ -247,6 +275,29 @@ async fn process_sse_frame(
                 ));
             };
             let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
+            if acc.is_isolated_refusal() {
+                discard_active_text_block(acc);
+                if delta_type == "text_delta" {
+                    let piece = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                    match acc.blocks.entry(index) {
+                        std::collections::btree_map::Entry::Occupied(mut occ) => {
+                            if let BlockState::Text { text, .. } = occ.get_mut() {
+                                text.push_str(piece);
+                            }
+                        }
+                        std::collections::btree_map::Entry::Vacant(vac) => {
+                            vac.insert(BlockState::Text {
+                                text: piece.to_owned(),
+                                healed_thinking: String::new(),
+                                raw_bytes_in: 0,
+                                was_healed: false,
+                                flushed: true,
+                            });
+                        }
+                    }
+                }
+                return Ok(false);
+            }
             if acc.active_text_block_index.is_some() && acc.active_text_block_index != Some(index) {
                 flush_active_text_block(acc, sink).await?;
             }
@@ -407,6 +458,9 @@ async fn process_sse_frame(
             if let Some(usage) = payload.get("usage") {
                 acc.usage.ingest(usage);
             }
+            if acc.is_isolated_refusal() {
+                discard_active_text_block(acc);
+            }
         }
 
         "message_stop" => {
@@ -519,7 +573,9 @@ pub(crate) async fn parse_messages_body_into_prepared(
         }
     }
 
-    flush_active_text_block(&mut acc, sink).await?;
+    if !acc.is_isolated_refusal() {
+        flush_active_text_block(&mut acc, sink).await?;
+    }
     finalize_turn(acc, ctx, replay_store, sink)
 }
 
@@ -539,7 +595,7 @@ fn finalize_turn(
     // refused client tool calls into ordinary user-visible `assistant_content`
     // or `tool_calls`.
     // ------------------------------------------------------------------------
-    if matches!(acc.stop_reason.as_deref(), Some("refusal" | "sensitive")) {
+    if acc.is_isolated_refusal() {
         let is_sensitive = acc.stop_reason.as_deref() == Some("sensitive");
         let (provider_code, diagnostic_msg) = build_refusal_diagnostic(
             acc.stop_reason.as_deref(),

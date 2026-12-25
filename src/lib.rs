@@ -46,6 +46,7 @@ pub mod cache;
 pub mod compaction;
 pub mod config;
 pub mod encode;
+mod endpoint_url;
 pub mod error;
 pub mod keepalive;
 pub mod parse;

@@ -17,6 +17,7 @@ use serde_json::{Value, value::RawValue};
 use crate::{
     config::{AnthropicMessagesConfig, PROVIDER_MODULE_ID},
     encode::{CompactionEncodeOverride, EncodeOptions, encode_messages_request_internal},
+    endpoint_url::validate_endpoint_url,
     error::{AnthropicError, ERROR_FORMAT},
     parse::usage::UsageAccumulator,
     replay::{AnthropicNativeCompactionPayload, ReplayPayloadStore, VerbatimJson},
@@ -40,7 +41,7 @@ pub struct AnthropicCompactionOptions {
     /// Optional model override for the compaction call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_override: Option<String>,
-    /// Optional Wave 0 [`ModelRequestOptions`] (service tier, cache retention).
+    /// Optional per-request [`ModelRequestOptions`] (service tier, cache retention).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_options: Option<ModelRequestOptions>,
 }
@@ -81,7 +82,7 @@ impl AnthropicCompactionOptions {
         self
     }
 
-    /// Attach Wave 0 [`ModelRequestOptions`] (e.g. `ServiceTier::Slow` or `CacheRetention`).
+    /// Attach per-request [`ModelRequestOptions`] (e.g. `ServiceTier::Slow` or `CacheRetention`).
     pub fn with_request_options(mut self, request_options: ModelRequestOptions) -> Self {
         self.request_options = Some(request_options);
         self
@@ -109,14 +110,7 @@ impl AnthropicCompactionOptions {
             }
         }
         if let Some(ref endpoint) = self.endpoint_override {
-            let trimmed = endpoint.trim();
-            if trimmed.is_empty()
-                || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-            {
-                return Err(AnthropicError::InvalidConfig(
-                    "compaction endpoint_override must start with https:// or http://".to_owned(),
-                ));
-            }
+            validate_endpoint_url(endpoint, "compaction endpoint_override")?;
         }
         if let Some(ref req_opts) = self.request_options {
             req_opts.validate()?;

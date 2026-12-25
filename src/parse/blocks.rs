@@ -61,11 +61,28 @@ pub(super) async fn apply_filtered_text_to_block(
     Ok(())
 }
 
+pub(super) fn discard_active_text_block(acc: &mut StreamAccumulator) {
+    if let Some(active_idx) = acc.active_text_block_index.take() {
+        if let Some(BlockState::Text { flushed, .. }) = acc.blocks.get_mut(&active_idx) {
+            *flushed = true;
+        }
+    }
+}
+
 pub(super) async fn flush_text_block(
     acc: &mut StreamAccumulator,
     index: usize,
     sink: &mut AttemptEventSink<'_>,
 ) -> Result<(), AnthropicError> {
+    if acc.is_isolated_refusal() {
+        if let Some(BlockState::Text { flushed, .. }) = acc.blocks.get_mut(&index) {
+            *flushed = true;
+        }
+        if acc.active_text_block_index == Some(index) {
+            acc.active_text_block_index = None;
+        }
+        return Ok(());
+    }
     let needs_flush = matches!(
         acc.blocks.get(&index),
         Some(BlockState::Text { flushed: false, .. })
@@ -90,6 +107,10 @@ pub(super) async fn flush_active_text_block(
     acc: &mut StreamAccumulator,
     sink: &mut AttemptEventSink<'_>,
 ) -> Result<(), AnthropicError> {
+    if acc.is_isolated_refusal() {
+        discard_active_text_block(acc);
+        return Ok(());
+    }
     if let Some(active_idx) = acc.active_text_block_index {
         flush_text_block(acc, active_idx, sink).await?;
     }
@@ -104,6 +125,11 @@ pub(super) async fn ingest_content_block(
     sink: &mut AttemptEventSink<'_>,
     is_complete: bool,
 ) -> Result<(), AnthropicError> {
+    if acc.is_isolated_refusal() {
+        discard_active_text_block(acc);
+        return ingest_refusal_content_block(acc, index, &raw_block_box);
+    }
+
     let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|error| {
         AnthropicError::MalformedResponse(format!("invalid content_block JSON: {error}"))
     })?;
@@ -279,5 +305,33 @@ pub(super) async fn ingest_content_block(
         }
     }
 
+    Ok(())
+}
+
+fn ingest_refusal_content_block(
+    acc: &mut StreamAccumulator,
+    index: usize,
+    raw_block: &RawValue,
+) -> Result<(), AnthropicError> {
+    let parsed: Value = serde_json::from_str(raw_block.get()).map_err(|error| {
+        AnthropicError::MalformedResponse(format!("invalid content_block JSON: {error}"))
+    })?;
+    if parsed.get("type").and_then(Value::as_str) == Some("text") {
+        let text = parsed
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        acc.blocks.insert(
+            index,
+            BlockState::Text {
+                text,
+                healed_thinking: String::new(),
+                raw_bytes_in: 0,
+                was_healed: false,
+                flushed: true,
+            },
+        );
+    }
     Ok(())
 }

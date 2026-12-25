@@ -26,6 +26,7 @@ use crate::{
         AnthropicMessagesConfig, Clock, EpochProvider, PROVIDER_MODULE_ID, StaticEpochProvider,
         SystemClock,
     },
+    endpoint_url::validate_endpoint_url,
     error::{AnthropicError, ERROR_FORMAT},
     keepalive::OAUTH_AUTH_BETA,
     slow_mode::{
@@ -259,15 +260,8 @@ impl AnthropicQuotaFetcher {
     /// Override the derived `/api/oauth/usage` endpoint URL (validated fail-closed).
     pub fn with_usage_endpoint(mut self, url: impl Into<String>) -> Result<Self, AnthropicError> {
         let candidate = url.into();
-        let trimmed = candidate.trim();
-        if trimmed.is_empty()
-            || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
-        {
-            return Err(AnthropicError::InvalidConfig(
-                "usage endpoint URL must start with https:// or http://".to_owned(),
-            ));
-        }
-        trimmed.clone_into(&mut self.usage_endpoint);
+        validate_endpoint_url(&candidate, "usage endpoint URL")?;
+        self.usage_endpoint = candidate;
         Ok(self)
     }
 
@@ -674,32 +668,29 @@ impl AnthropicQuotaFetcher {
 /// Derive Anthropic's `/api/oauth/usage` URL from a configured Messages API endpoint URL
 /// while preserving any custom host or proxy path prefix.
 pub fn usage_endpoint_url(messages_endpoint: &str) -> Result<String, AnthropicError> {
-    let trimmed = messages_endpoint.trim();
-    if trimmed.is_empty() || !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err(AnthropicError::InvalidConfig(
-            "endpoint_url must start with https:// or http://".to_owned(),
-        ));
-    }
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let without_trailing = without_query.trim_end_matches('/');
-    let lower = without_trailing.to_ascii_lowercase();
+    let parsed = validate_endpoint_url(messages_endpoint, "endpoint_url")?;
+    let trimmed_path = parsed.path.trim_end_matches('/');
+    let lower_path = trimmed_path.to_ascii_lowercase();
 
-    if lower.ends_with(ANTHROPIC_USAGE_ENDPOINT_PATH) {
-        return Ok(without_trailing.to_owned());
+    if lower_path.ends_with(ANTHROPIC_USAGE_ENDPOINT_PATH) {
+        return Ok(format!("{}{trimmed_path}", parsed.origin));
     }
 
-    let base_len = if lower.ends_with("/v1/messages") {
-        without_trailing.len().saturating_sub("/v1/messages".len())
-    } else if lower.ends_with("/api/oauth") {
-        without_trailing.len().saturating_sub("/api/oauth".len())
-    } else if lower.ends_with("/v1") {
-        without_trailing.len().saturating_sub("/v1".len())
+    let base_len = if lower_path.ends_with("/v1/messages") {
+        trimmed_path.len().saturating_sub("/v1/messages".len())
+    } else if lower_path.ends_with("/api/oauth") {
+        trimmed_path.len().saturating_sub("/api/oauth".len())
+    } else if lower_path.ends_with("/v1") {
+        trimmed_path.len().saturating_sub("/v1".len())
     } else {
-        without_trailing.len()
+        trimmed_path.len()
     };
 
-    let root = without_trailing.get(..base_len).unwrap_or(without_trailing);
-    Ok(format!("{root}{ANTHROPIC_USAGE_ENDPOINT_PATH}"))
+    let root_path = trimmed_path.get(..base_len).unwrap_or(trimmed_path);
+    Ok(format!(
+        "{}{root_path}{ANTHROPIC_USAGE_ENDPOINT_PATH}",
+        parsed.origin
+    ))
 }
 
 #[cfg(test)]

@@ -44,6 +44,7 @@ use crate::{
         AnthropicAuthMode, AnthropicMessagesConfig, Clock, EpochProvider, PROVIDER_MODULE_ID,
         StaticEpochProvider, SystemClock,
     },
+    endpoint_url::validate_endpoint_url,
     error::AnthropicError,
     slow_mode::find_header_case_insensitive,
 };
@@ -592,25 +593,22 @@ impl KeepaliveContext {
 
 /// Derive Anthropic's `/v1/messages/cache_touch` URL from a configured Messages endpoint URL.
 pub fn cache_touch_endpoint_url(messages_endpoint: &str) -> Result<String, AnthropicError> {
-    let trimmed = messages_endpoint.trim();
-    if trimmed.is_empty() || !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err(AnthropicError::InvalidConfig(
-            "endpoint_url must start with https:// or http://".to_owned(),
+    let parsed = validate_endpoint_url(messages_endpoint, "endpoint_url")?;
+    let trimmed_path = parsed.path.trim_end_matches('/');
+    let lower_path = trimmed_path.to_ascii_lowercase();
+    if lower_path.ends_with("/cache_touch") {
+        return Ok(format!("{}{trimmed_path}", parsed.origin));
+    }
+    if lower_path.ends_with("/messages") {
+        return Ok(format!("{}{trimmed_path}/cache_touch", parsed.origin));
+    }
+    if lower_path.ends_with("/v1") {
+        return Ok(format!(
+            "{}{trimmed_path}/messages/cache_touch",
+            parsed.origin
         ));
     }
-    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    let without_trailing = without_query.trim_end_matches('/');
-    let lower = without_trailing.to_ascii_lowercase();
-    if lower.ends_with("/cache_touch") {
-        return Ok(without_trailing.to_owned());
-    }
-    if lower.ends_with("/messages") {
-        return Ok(format!("{without_trailing}/cache_touch"));
-    }
-    if lower.ends_with("/v1") {
-        return Ok(format!("{without_trailing}/messages/cache_touch"));
-    }
-    Ok(format!("{without_trailing}{CACHE_TOUCH_PATH}"))
+    Ok(format!("{}{trimmed_path}{CACHE_TOUCH_PATH}", parsed.origin))
 }
 
 /// Returns `true` when response headers report `anthropic-cache-keepalive: active`.
