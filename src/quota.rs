@@ -465,7 +465,9 @@ impl AnthropicQuotaFetcher {
         let mut limits: Vec<QuotaLimit> = Vec::new();
         let mut push_limit = |candidate: Option<QuotaLimit>| {
             if let Some(limit) = candidate {
-                if limits.len() < MAX_QUOTA_LIMITS {
+                if limits.len() < MAX_QUOTA_LIMITS
+                    && !limits.iter().any(|existing| existing.id == limit.id)
+                {
                     limits.push(limit);
                 }
             }
@@ -512,7 +514,6 @@ impl AnthropicQuotaFetcher {
             Some("sonnet"),
         ));
 
-        let mut seen_slugs: Vec<String> = Vec::new();
         for entry in &api_limit_entries {
             if entry.kind != "weekly_scoped" {
                 continue;
@@ -521,10 +522,9 @@ impl AnthropicQuotaFetcher {
                 continue;
             };
             let slug = slugify_ascii(display_name);
-            if slug.is_empty() || seen_slugs.contains(&slug) {
+            if slug.is_empty() {
                 continue;
             }
-            seen_slugs.push(slug.clone());
             push_limit(build_percent_quota_limit(
                 &format!("anthropic:7d:{slug}"),
                 &format!("Claude 7 Day ({display_name})"),

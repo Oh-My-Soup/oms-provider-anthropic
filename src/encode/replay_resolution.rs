@@ -101,9 +101,12 @@ pub(super) fn resolve_replay_attachments(
 
                 if payload.is_signed {
                     carries_signed_compaction = true;
-                }
-                if payload.is_legacy_encrypted {
+                } else if payload.is_legacy_encrypted {
                     carries_legacy_compaction = true;
+                } else {
+                    // Unsigned non-legacy `compaction` blocks still require `compact-2026-09-04`
+                    // on replay so Anthropic accepts the `"type": "compaction"` wire block.
+                    carries_signed_compaction = true;
                 }
 
                 if let Some(target_idx) =

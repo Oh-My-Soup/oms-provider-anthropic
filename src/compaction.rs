@@ -9,7 +9,7 @@ use oms_contracts::{
     ReplayAttachment, ReplayCompatibilityKey, ReplayMode, TokenUsage, TurnId,
 };
 use oms_provider_support::{
-    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseDecoder, store_verified_payload,
+    MAX_SSE_BODY_BYTES, MAX_SSE_LINE_BYTES, SseDecoder, scrub_error_label, store_verified_payload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -347,6 +347,7 @@ fn parse_compaction_json(
         let (code, message) = ERROR_FORMAT.read_error(env.error.as_ref(), "Anthropic API error");
         return Err(AnthropicError::ProviderResponseFailed { code, message });
     }
+    validate_compaction_stop_reason(env.stop_reason.as_deref())?;
 
     let response_id = env.id.filter(|value| !value.trim().is_empty());
     let mut usage_acc = UsageAccumulator::default();
@@ -395,6 +396,7 @@ fn parse_compaction_sse(
     let mut stop_reason: Option<String> = None;
     let mut usage_acc = UsageAccumulator::default();
     let mut extracted: Option<ExtractedCompactionBlock> = None;
+    let mut seen_any_event = false;
     let mut done = false;
 
     while !done {
@@ -411,6 +413,7 @@ fn parse_compaction_sse(
             &mut stop_reason,
             &mut usage_acc,
             &mut extracted,
+            &mut seen_any_event,
         )?;
     }
 
@@ -419,16 +422,30 @@ fn parse_compaction_sse(
             .finish()
             .map_err(|err| AnthropicError::MalformedResponse(format!("Anthropic {err}")))?
         {
-            let _ = ingest_compaction_sse_frame(
+            done = ingest_compaction_sse_frame(
                 frame.event.as_deref(),
                 &frame.data,
                 &mut response_id,
                 &mut stop_reason,
                 &mut usage_acc,
                 &mut extracted,
+                &mut seen_any_event,
             )?;
         }
     }
+
+    if !seen_any_event {
+        return Err(AnthropicError::MalformedResponse(
+            "Anthropic compaction SSE stream contained zero response events".to_owned(),
+        ));
+    }
+    if !done {
+        return Err(AnthropicError::MalformedResponse(
+            "Anthropic compaction SSE stream ended before `message_stop`, so the compaction reply is incomplete"
+                .to_owned(),
+        ));
+    }
+    validate_compaction_stop_reason(stop_reason.as_deref())?;
 
     let block = extracted.ok_or_else(|| {
         AnthropicError::MalformedResponse(
@@ -446,6 +463,7 @@ fn ingest_compaction_sse_frame(
     stop_reason: &mut Option<String>,
     usage_acc: &mut UsageAccumulator,
     extracted: &mut Option<ExtractedCompactionBlock>,
+    seen_any_event: &mut bool,
 ) -> Result<bool, AnthropicError> {
     if data.len() > MAX_SSE_LINE_BYTES {
         return Err(AnthropicError::MalformedResponse(format!(
@@ -466,6 +484,7 @@ fn ingest_compaction_sse_frame(
             "invalid Anthropic compaction SSE JSON frame: {error}"
         ))
     })?;
+    *seen_any_event = true;
 
     let event_type = payload
         .get("type")
@@ -482,6 +501,13 @@ fn ingest_compaction_sse_frame(
                     .filter(|text| !text.trim().is_empty())
                 {
                     *response_id = Some(id.to_owned());
+                }
+                if let Some(reason_val) = msg.get("stop_reason") {
+                    parse_optional_stop_reason_field(
+                        reason_val,
+                        "compaction message_start stop_reason",
+                        stop_reason,
+                    )?;
                 }
                 if let Some(usage) = msg.get("usage") {
                     usage_acc.ingest(usage);
@@ -502,11 +528,25 @@ fn ingest_compaction_sse_frame(
             }
         }
         "message_delta" => {
-            if let Some(reason) = payload
-                .pointer("/delta/stop_reason")
-                .and_then(Value::as_str)
-            {
-                *stop_reason = Some(reason.to_owned());
+            if let Some(delta) = payload.get("delta") {
+                match delta {
+                    Value::Null => {}
+                    Value::Object(delta_obj) => {
+                        if let Some(reason_val) = delta_obj.get("stop_reason") {
+                            parse_optional_stop_reason_field(
+                                reason_val,
+                                "compaction message_delta stop_reason",
+                                stop_reason,
+                            )?;
+                        }
+                    }
+                    other => {
+                        return Err(AnthropicError::MalformedResponse(format!(
+                            "compaction message_delta delta must be an object or null, got {}",
+                            json_value_kind(other)
+                        )));
+                    }
+                }
             }
             if let Some(usage) = payload.get("usage") {
                 usage_acc.ingest(usage);
@@ -525,6 +565,60 @@ fn ingest_compaction_sse_frame(
     Ok(false)
 }
 
+const fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn parse_optional_stop_reason_field(
+    value: &Value,
+    field_label: &str,
+    target: &mut Option<String>,
+) -> Result<(), AnthropicError> {
+    match value {
+        Value::Null => Ok(()),
+        Value::String(reason) => {
+            *target = Some(reason.clone());
+            Ok(())
+        }
+        other => Err(AnthropicError::MalformedResponse(format!(
+            "{field_label} must be a string or null, got {}",
+            json_value_kind(other)
+        ))),
+    }
+}
+
+fn validate_compaction_stop_reason(stop_reason: Option<&str>) -> Result<(), AnthropicError> {
+    let Some(reason) = stop_reason else {
+        return Ok(());
+    };
+    match reason {
+        "compaction"
+        | "end_turn"
+        | "stop_sequence"
+        | "pause_turn"
+        | "max_tokens"
+        | "model_context_window_exceeded" => Ok(()),
+        "refusal" | "sensitive" => Err(AnthropicError::ProviderResponseFailed {
+            code: Some(reason.to_owned()),
+            message: format!("Anthropic compaction aborted with stop_reason `{reason}`"),
+        }),
+        "cancelled" => Err(AnthropicError::Cancelled(
+            "Anthropic compaction aborted with stop_reason `cancelled`".to_owned(),
+        )),
+        other => Err(AnthropicError::MalformedResponse(format!(
+            "Anthropic compaction returned abnormal stop_reason `{}`",
+            scrub_error_label(other)
+        ))),
+    }
+}
+
 fn try_extract_compaction_block(
     raw_block_box: Box<RawValue>,
 ) -> Result<Option<ExtractedCompactionBlock>, AnthropicError> {
@@ -536,7 +630,7 @@ fn try_extract_compaction_block(
     }
 
     let content = parsed.get("content").and_then(Value::as_str).unwrap_or("");
-    if content.is_empty() {
+    if content.trim().is_empty() {
         return Err(AnthropicError::MalformedResponse(
             "compaction block missing non-empty content".to_owned(),
         ));
@@ -553,16 +647,8 @@ fn try_extract_compaction_block(
         }
     }
 
-    let signature = parsed
-        .get("signature")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
-    let encrypted_content = parsed
-        .get("encrypted_content")
-        .and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned);
+    let signature = parse_optional_non_empty_string_field(&parsed, "signature")?;
+    let encrypted_content = parse_optional_non_empty_string_field(&parsed, "encrypted_content")?;
 
     Ok(Some(ExtractedCompactionBlock {
         summary: content.to_owned(),
@@ -572,4 +658,18 @@ fn try_extract_compaction_block(
         encrypted_content,
         raw_block: VerbatimJson::from_raw_value(raw_block_box),
     }))
+}
+
+fn parse_optional_non_empty_string_field(
+    parsed: &Value,
+    field: &str,
+) -> Result<Option<String>, AnthropicError> {
+    match parsed.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok((!text.is_empty()).then(|| text.clone())),
+        Some(other) => Err(AnthropicError::MalformedResponse(format!(
+            "compaction block `{field}` must be a string or null, got {}",
+            json_value_kind(other)
+        ))),
+    }
 }
