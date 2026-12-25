@@ -34,8 +34,9 @@ use oms_provider_anthropic::{
     CACHE_KEEPALIVE_HEADER, COMPACTION_BETA, CacheKeepaliveConfig,
     DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, EXTENDED_CONTEXT_1M_BETA, EncodeOptions, EpochSnapshot,
     FixedClock, InMemoryReplayPayloadStore, KeepaliveStopReason, KeepaliveTickOutcome,
-    MAX_COMPACTION_INSTRUCTIONS_BYTES, OAUTH_AUTH_BETA, PROVIDER_MODULE_ID, QuotaSource,
-    QuotaStatus, QuotaUnit, RetryPolicy, StreamHealConfig, ThinkingLoopAction, ThinkingLoopConfig,
+    LEGACY_COMPACTION_BETA, MAX_COMPACTION_INSTRUCTIONS_BYTES, MAX_SLOW_MODE_CAPACITY_ATTEMPTS,
+    MAX_SLOW_MODE_WAIT_MS, OAUTH_AUTH_BETA, PROVIDER_MODULE_ID, QuotaSource, QuotaStatus,
+    QuotaUnit, RetryPolicy, StreamHealConfig, ThinkingLoopAction, ThinkingLoopConfig,
     ThinkingLoopKind, encode_messages_request_with_options, parse_anthropic_slow_mode_headers,
 };
 use oms_sdk::{
@@ -2060,4 +2061,966 @@ async fn quota_fetcher_parses_usage_endpoint_merges_headers_and_handles_absent_r
         AnthropicQuotaFetcher::parse_usage_payload(b"not-json", 1_760_000_000_000, None),
         Err(AnthropicError::MalformedResponse(_))
     ));
+}
+
+// ============================================================================
+// 6. Verifier Remediation Regressions (Bounds, Cancellation, Fail-Closed Parsing)
+// ============================================================================
+
+struct ConstantDecisionSlowHooks {
+    active: AtomicBool,
+    decision: AnthropicSlowModeRetry,
+    failures: Mutex<Vec<AnthropicSlowModeFailure>>,
+}
+
+impl ConstantDecisionSlowHooks {
+    fn new(initially_active: bool, decision: AnthropicSlowModeRetry) -> Self {
+        Self {
+            active: AtomicBool::new(initially_active),
+            decision,
+            failures: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl AnthropicSlowModeHooks for ConstantDecisionSlowHooks {
+    fn is_active(&self, _lane: &str) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn observe(&self, _signal: &AnthropicSlowModeSignal, _lane: &str) {}
+
+    async fn on_failure(
+        &self,
+        failure: &AnthropicSlowModeFailure,
+    ) -> Option<AnthropicSlowModeRetry> {
+        self.failures.lock().unwrap().push(failure.clone());
+        Some(self.decision)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_mode_hooks_cap_non_capacity_retry_loops_and_reject_oversized_delays() {
+    let rate_limited = error_response(
+        429,
+        BTreeMap::from([(
+            "anthropic-ratelimit-unified-slow-offer".to_owned(),
+            "treatment".to_owned(),
+        )]),
+        "rate_limit_error",
+        "Rate limited",
+    );
+
+    // 1. Unconditional `capacity_wait: false` with 0ms delay must terminate at the hard attempt cap.
+    let loop_broker = Arc::new(MockBroker::repeating(rate_limited.clone()));
+    let loop_hooks = Arc::new(ConstantDecisionSlowHooks::new(
+        false,
+        AnthropicSlowModeRetry {
+            delay_ms: 0,
+            capacity_wait: false,
+        },
+    ));
+    let loop_provider = AnthropicMessagesProvider::new(
+        oauth_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        loop_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(loop_hooks);
+
+    let (tx_loop, _rx_loop) = mpsc::channel(8);
+    let loop_err = loop_provider
+        .stream_turn_typed(text_plan("Bound non-capacity retry loop"), tx_loop)
+        .await
+        .expect_err("unconditional non-capacity retry hook must hit hard attempt cap");
+    assert!(matches!(
+        loop_err,
+        AnthropicError::HttpStatus { status: 429, .. }
+    ));
+    assert_eq!(
+        loop_broker.request_count(),
+        usize::try_from(MAX_SLOW_MODE_CAPACITY_ATTEMPTS).unwrap() + 1,
+        "non-capacity slow-mode retries must be capped at MAX_SLOW_MODE_CAPACITY_ATTEMPTS"
+    );
+
+    // 2. Unbounded delay (`u64::MAX` ms) with `capacity_wait: false` must be rejected with zero sleep.
+    let sleep_broker = Arc::new(MockBroker::repeating(rate_limited));
+    let sleep_hooks = Arc::new(ConstantDecisionSlowHooks::new(
+        false,
+        AnthropicSlowModeRetry {
+            delay_ms: u64::MAX,
+            capacity_wait: false,
+        },
+    ));
+    let sleep_provider = AnthropicMessagesProvider::new(
+        oauth_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        sleep_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(sleep_hooks);
+
+    let started = Instant::now();
+    let (tx_sleep, _rx_sleep) = mpsc::channel(8);
+    let sleep_err = sleep_provider
+        .stream_turn_typed(text_plan("Reject u64::MAX slow delay"), tx_sleep)
+        .await
+        .expect_err("oversized slow-mode delay must fail closed without sleeping");
+    assert!(matches!(
+        sleep_err,
+        AnthropicError::HttpStatus { status: 429, .. }
+    ));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(sleep_broker.request_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_mode_hook_ceilings_persist_across_outer_pre_delta_retries() {
+    let rate_limited_zero_retry = error_response(
+        429,
+        BTreeMap::from([
+            ("retry-after".to_owned(), "0".to_owned()),
+            (
+                "anthropic-ratelimit-unified-slow-status".to_owned(),
+                "slot_busy".to_owned(),
+            ),
+        ]),
+        "rate_limit_error",
+        "Slow slot busy",
+    );
+
+    // 1. Cumulative wait ceiling must NOT reset across outer `execute_pre_delta_with_retry` attempts.
+    let wait_broker = Arc::new(MockBroker::repeating(rate_limited_zero_retry.clone()));
+    let wait_hooks = Arc::new(ConstantDecisionSlowHooks::new(
+        true,
+        AnthropicSlowModeRetry {
+            delay_ms: 300_000,
+            capacity_wait: true,
+        },
+    ));
+    let wait_policy = RetryPolicy::default()
+        .with_max_attempts(4)
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(10))
+        .with_max_total_wait(Duration::from_secs(5));
+    let wait_provider = AnthropicMessagesProvider::new(
+        oauth_config().with_retry_policy(wait_policy),
+        wait_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(wait_hooks);
+
+    let started = Instant::now();
+    let (tx_wait, _rx_wait) = mpsc::channel(8);
+    let wait_err = wait_provider
+        .stream_turn_typed(
+            text_plan("Persist wait budget across outer retries"),
+            tx_wait,
+        )
+        .await
+        .expect_err("persistent 429s must surface HttpStatus");
+    assert!(matches!(
+        wait_err,
+        AnthropicError::HttpStatus { status: 429, .. }
+    ));
+    // Outer attempt 1 takes 2 x 300s = 600s (`MAX_SLOW_MODE_WAIT_MS`) slow waits + 3 outer retries
+    // with 0s Retry-After (no additional 300s slow waits on outer attempts 2..4).
+    assert!(
+        started.elapsed() <= Duration::from_millis(MAX_SLOW_MODE_WAIT_MS + 100),
+        "slow-mode wait budget multiplied across outer retries: elapsed={:?}",
+        started.elapsed()
+    );
+    // 1 initial + 2 slow waits on outer attempt 1 + 3 outer retry attempts (each taking 0 slow waits) = 6.
+    assert_eq!(wait_broker.request_count(), 6);
+
+    // 2. Attempt ceiling must NOT reset across outer attempts (32 total slow retries + 4 outer attempts = 36).
+    let attempt_broker = Arc::new(MockBroker::repeating(rate_limited_zero_retry));
+    let attempt_hooks = Arc::new(ConstantDecisionSlowHooks::new(
+        true,
+        AnthropicSlowModeRetry {
+            delay_ms: 0,
+            capacity_wait: true,
+        },
+    ));
+    let attempt_provider = AnthropicMessagesProvider::new(
+        oauth_config().with_retry_policy(wait_policy),
+        attempt_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(attempt_hooks);
+
+    let (tx_attempt, _rx_attempt) = mpsc::channel(8);
+    let attempt_err = attempt_provider
+        .stream_turn_typed(
+            text_plan("Persist attempt budget across outer retries"),
+            tx_attempt,
+        )
+        .await
+        .expect_err("persistent 429s must surface HttpStatus");
+    assert!(matches!(
+        attempt_err,
+        AnthropicError::HttpStatus { status: 429, .. }
+    ));
+    assert_eq!(
+        attempt_broker.request_count(),
+        usize::try_from(MAX_SLOW_MODE_CAPACITY_ATTEMPTS).unwrap() + 4
+    );
+}
+
+#[tokio::test]
+async fn slow_mode_hooks_align_wire_header_with_sent_slow_and_activate_on_per_turn_slow_tier() {
+    // 1. When `config.slow_mode == Enabled` and `hooks.is_active(lane) == false`, the wire
+    //    request must NOT keep `anthropic-usage-limit: slow` while `sent_slow` reports `false`.
+    let offer_429 = error_response(
+        429,
+        BTreeMap::from([(
+            "anthropic-ratelimit-unified-slow-offer".to_owned(),
+            "treatment".to_owned(),
+        )]),
+        "rate_limit_error",
+        "Offer slow lane",
+    );
+    let ok_reply = sse_simple_text("msg_slow_aligned", "Aligned slow mode.", BTreeMap::new());
+
+    let align_broker = Arc::new(MockBroker::queued(vec![
+        Ok(offer_429.clone()),
+        Ok(ok_reply.clone()),
+    ]));
+    let align_hooks = Arc::new(RecordingSlowModeHooks::new(false, false));
+    let align_provider = AnthropicMessagesProvider::new(
+        base_config()
+            .with_slow_mode(true)
+            .with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        align_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(align_hooks.clone());
+
+    let (tx_align, _rx_align) = mpsc::channel(16);
+    align_provider
+        .stream_turn_typed(text_plan("Align slow hook and wire header"), tx_align)
+        .await
+        .expect("hook negotiation should succeed");
+
+    let align_captured = align_broker.captured();
+    assert_eq!(align_captured.len(), 2);
+    assert!(
+        !align_captured[0]
+            .headers
+            .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER),
+        "attempt 1 must omit anthropic-usage-limit when slow hook is inactive"
+    );
+    assert_eq!(
+        align_captured[1]
+            .headers
+            .get(ANTHROPIC_USAGE_LIMIT_HEADER)
+            .map(String::as_str),
+        Some(ANTHROPIC_SLOW_USAGE_LIMIT)
+    );
+    {
+        let recorded_failures = align_hooks.failures.lock().unwrap();
+        assert_eq!(recorded_failures.len(), 1);
+        assert!(!recorded_failures[0].sent_slow);
+    }
+
+    // 2. When `auth_mode == ApiKey` and `config.slow_mode == Disabled`, per-turn
+    //    `ModelRequestOptions::service_tier(ServiceTier::Slow)` must still activate slow hooks.
+    let per_turn_broker = Arc::new(MockBroker::queued(vec![Ok(offer_429), Ok(ok_reply)]));
+    let per_turn_hooks = Arc::new(RecordingSlowModeHooks::new(false, false));
+    let per_turn_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        per_turn_broker.clone(),
+    )
+    .unwrap()
+    .with_slow_mode_hooks(per_turn_hooks.clone());
+
+    let (tx_turn, _rx_turn) = mpsc::channel(16);
+    let turn_res = per_turn_provider
+        .stream_turn_with_options_typed(
+            text_plan("Per-turn ServiceTier::Slow activates slow hooks on ApiKey"),
+            ModelRequestOptions::new().with_service_tier(ServiceTier::Slow),
+            tx_turn,
+        )
+        .await
+        .expect("per-turn ServiceTier::Slow must engage slow-mode hooks on ApiKey");
+    assert_eq!(turn_res.response_id.as_deref(), Some("msg_slow_aligned"));
+    assert_eq!(per_turn_broker.request_count(), 2);
+    assert_eq!(per_turn_hooks.failures.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header() {
+    let plan = text_plan("Check service tier precedence");
+
+    // 1. `config.slow_mode == Enabled` + per-turn `ServiceTier::Fast` / `UltraFast`:
+    //    must emit `"service_tier": "auto"` WITHOUT `anthropic-usage-limit: slow`.
+    let slow_cfg = base_config().with_slow_mode(true);
+    for fast_tier in [ServiceTier::Fast, ServiceTier::UltraFast] {
+        let req_opts = ModelRequestOptions::new().with_service_tier(fast_tier);
+        let encoded = encode_messages_request_with_options(
+            &slow_cfg,
+            &plan,
+            &EncodeOptions::new().with_request_options(&req_opts),
+        )
+        .unwrap();
+        assert_eq!(encoded.body["service_tier"], "auto");
+        assert!(
+            !encoded
+                .extra_headers
+                .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER),
+            "fast per-turn override must suppress anthropic-usage-limit: slow"
+        );
+    }
+
+    // 2. `config.service_tier == ServiceTier::Slow` + `EncodeOptions::with_slow_mode(false)`:
+    //    must suppress both `"service_tier": "standard_only"` and `anthropic-usage-limit: slow`.
+    let slow_tier_cfg = base_config().with_service_tier(ServiceTier::Slow);
+    let suppressed = encode_messages_request_with_options(
+        &slow_tier_cfg,
+        &plan,
+        &EncodeOptions::new().with_slow_mode(false),
+    )
+    .unwrap();
+    assert!(suppressed.body.get("service_tier").is_none());
+    assert!(
+        !suppressed
+            .extra_headers
+            .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER)
+    );
+
+    // 3. `config.service_tier == ServiceTier::Fast` + `EncodeOptions::with_slow_mode(true)`:
+    //    explicit per-request slow override emits both `"standard_only"` and `slow` header.
+    let fast_cfg = base_config().with_service_tier(ServiceTier::Fast);
+    let forced_slow = encode_messages_request_with_options(
+        &fast_cfg,
+        &plan,
+        &EncodeOptions::new().with_slow_mode(true),
+    )
+    .unwrap();
+    assert_eq!(forced_slow.body["service_tier"], "standard_only");
+    assert_eq!(
+        forced_slow
+            .extra_headers
+            .get(ANTHROPIC_USAGE_LIMIT_HEADER)
+            .map(String::as_str),
+        Some(ANTHROPIC_SLOW_USAGE_LIMIT)
+    );
+}
+
+struct BlockingBroker {
+    entered: Arc<tokio::sync::Notify>,
+    release: Option<Arc<tokio::sync::Notify>>,
+    request_count: std::sync::atomic::AtomicUsize,
+}
+
+impl BlockingBroker {
+    fn hanging(entered: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            entered,
+            release: None,
+            request_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn gated(entered: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            entered,
+            release: Some(release),
+            request_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for BlockingBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.request_count.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        if let Some(ref gate) = self.release {
+            gate.notified().await;
+            Ok(ok_json_response(&json!({ "ok": true }), BTreeMap::new()))
+        } else {
+            std::future::pending::<Result<HttpBrokerResponse, SdkError>>().await
+        }
+    }
+
+    async fn execute_http_stream(
+        &self,
+        _req: HttpBrokerRequest,
+    ) -> Result<HttpBrokerStreamResponse, SdkError> {
+        Err(SdkError::Internal("unexpected streaming call".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn cache_keepalive_caps_open_stream_not_found_and_concurrent_ticks_at_max_ticks() {
+    // 1. While `stream_open == true`, HTTP 404 still consumes `max_ticks` budget.
+    let nf_broker = Arc::new(MockBroker::repeating(error_response(
+        404,
+        BTreeMap::new(),
+        "not_found_error",
+        "Record not ready",
+    )));
+    let nf_one = AnthropicCacheKeepalive::new(
+        oauth_config(),
+        nf_broker.clone(),
+        "req_open_404_cap_one",
+        CacheKeepaliveConfig::new().with_max_ticks(1),
+    )
+    .unwrap();
+    assert_eq!(
+        nf_one.tick_once().await,
+        KeepaliveTickOutcome::Stopped(KeepaliveStopReason::BudgetExhausted)
+    );
+    assert_eq!(
+        nf_one.tick_once().await,
+        KeepaliveTickOutcome::Stopped(KeepaliveStopReason::BudgetExhausted)
+    );
+    assert_eq!(nf_broker.request_count(), 1);
+    assert_eq!(nf_one.snapshot().ticks_sent, 1);
+
+    // 2. Concurrent `tick_once()` calls with `max_ticks == 1` must never race past `max_ticks`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gated_broker = Arc::new(BlockingBroker::gated(entered.clone(), release.clone()));
+    let keepalive = Arc::new(
+        AnthropicCacheKeepalive::new(
+            oauth_config(),
+            gated_broker.clone(),
+            "req_concurrent_cap",
+            CacheKeepaliveConfig::new().with_max_ticks(1),
+        )
+        .unwrap(),
+    );
+
+    let first_handle = {
+        let ka_clone = Arc::clone(&keepalive);
+        tokio::spawn(async move { ka_clone.tick_once().await })
+    };
+    entered.notified().await;
+
+    let mut racing_handles = Vec::new();
+    for _ in 0..3 {
+        let ka_clone = Arc::clone(&keepalive);
+        racing_handles.push(tokio::spawn(async move { ka_clone.tick_once().await }));
+    }
+    tokio::task::yield_now().await;
+    release.notify_waiters();
+
+    let first_outcome = first_handle.await.unwrap();
+    assert!(matches!(
+        first_outcome,
+        KeepaliveTickOutcome::Renewed { ticks_sent: 1, .. }
+    ));
+    for handle in racing_handles {
+        assert_eq!(
+            handle.await.unwrap(),
+            KeepaliveTickOutcome::Stopped(KeepaliveStopReason::BudgetExhausted)
+        );
+    }
+    assert_eq!(gated_broker.request_count(), 1);
+    assert_eq!(keepalive.snapshot().ticks_sent, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cache_keepalive_cancels_in_flight_touch_promptly_on_stop_and_external_cancel() {
+    let clock = Arc::new(FixedClock::new(1_750_000_000_000));
+    let epochs = Arc::new(AtomicEpochProvider::new(EpochSnapshot::default()));
+    let cfg = CacheKeepaliveConfig::new()
+        .with_interval(Duration::from_secs(5))
+        .with_touch_timeout_ms(60_000);
+
+    // 1. `stop_and_join()` cancels an in-flight `execute_http` immediately without waiting 60s.
+    let entered_stop = Arc::new(tokio::sync::Notify::new());
+    let broker_stop = Arc::new(BlockingBroker::hanging(entered_stop.clone()));
+    let ka_stop = AnthropicCacheKeepalive::spawn(
+        oauth_config(),
+        broker_stop.clone(),
+        epochs.clone(),
+        clock.clone(),
+        CancelSignal::never(),
+        "req_cancel_stop_and_join",
+        cfg,
+    )
+    .unwrap();
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    entered_stop.notified().await;
+    assert_eq!(broker_stop.request_count(), 1);
+
+    let stop_started = Instant::now();
+    let snap = ka_stop.stop_and_join().await;
+    assert_eq!(stop_started.elapsed(), Duration::ZERO);
+    assert_eq!(snap.stop_reason, Some(KeepaliveStopReason::Cancelled));
+    assert_eq!(snap.ticks_sent, 1);
+
+    // 2. External `CancelSignal` also cancels an in-flight `execute_http` immediately.
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let entered_ext = Arc::new(tokio::sync::Notify::new());
+    let broker_ext = Arc::new(BlockingBroker::hanging(entered_ext.clone()));
+    let ka_ext = AnthropicCacheKeepalive::spawn(
+        oauth_config(),
+        broker_ext.clone(),
+        epochs,
+        clock,
+        cancel_signal,
+        "req_cancel_external_signal",
+        cfg,
+    )
+    .unwrap();
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    entered_ext.notified().await;
+    assert_eq!(broker_ext.request_count(), 1);
+
+    let ext_started = Instant::now();
+    cancel_tx.send(true).unwrap();
+    let ext_snap = ka_ext.stop_and_join().await;
+    assert_eq!(ext_started.elapsed(), Duration::ZERO);
+    assert_eq!(ext_snap.stop_reason, Some(KeepaliveStopReason::Cancelled));
+    assert_eq!(ext_snap.ticks_sent, 1);
+}
+
+#[tokio::test]
+async fn cache_keepalive_renews_after_settlement_when_record_lifetime_at_or_below_touch_timeout() {
+    let clock = Arc::new(MutableClock::new(1_750_000_000_000));
+    let broker = Arc::new(MockBroker::repeating(ok_json_response(
+        &json!({ "ok": true }),
+        BTreeMap::new(),
+    )));
+
+    // `record_lifetime` (5s) <= default `touch_timeout_ms` (10s) must NOT immediately lapse at t=0.
+    let keepalive = AnthropicCacheKeepalive::new(
+        oauth_config(),
+        broker.clone(),
+        "req_short_lifetime",
+        CacheKeepaliveConfig::new()
+            .with_record_lifetime(Duration::from_secs(5))
+            .with_touch_timeout_ms(10_000),
+    )
+    .unwrap()
+    .with_clock(clock.clone());
+
+    keepalive.mark_stream_settled();
+    let immediate = keepalive.tick_once().await;
+    assert!(matches!(
+        immediate,
+        KeepaliveTickOutcome::Renewed { ticks_sent: 1, .. }
+    ));
+    assert_eq!(broker.request_count(), 1);
+
+    // Advancing past the post-settlement cutoff stops cleanly with `RecordLapsed`.
+    clock.advance_ms(5_000);
+    assert_eq!(
+        keepalive.tick_once().await,
+        KeepaliveTickOutcome::Stopped(KeepaliveStopReason::RecordLapsed)
+    );
+    assert_eq!(broker.request_count(), 1);
+}
+
+#[tokio::test]
+async fn remote_compaction_rejects_truncated_sse_and_abnormal_or_malformed_stop_reasons() {
+    let plan = text_plan("Fail closed on incomplete or abnormal compaction");
+    let compact_opts = AnthropicCompactionOptions::new();
+
+    // 1. Truncated SSE stream after `content_block_start` without `message_stop`/`[DONE]` fails closed.
+    let truncated_sse = sse_response(
+        &[
+            json!({
+                "type": "message_start",
+                "message": { "id": "msg_trunc_compact", "usage": { "input_tokens": 200 } }
+            }),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "compaction",
+                    "content": "Truncated summary.",
+                    "signature": "sig_trunc"
+                }
+            }),
+        ],
+        BTreeMap::new(),
+    );
+    let trunc_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let trunc_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        Arc::new(MockBroker::queued(vec![Ok(truncated_sse)])),
+    )
+    .unwrap()
+    .with_replay_store(trunc_store.clone());
+    let trunc_err = trunc_provider
+        .compact_remote(&plan, &compact_opts)
+        .await
+        .expect_err("truncated compaction SSE stream must fail closed");
+    assert!(matches!(trunc_err, AnthropicError::MalformedResponse(_)));
+    assert!(trunc_store.is_empty());
+
+    // 2. Trailing `message_stop` without final blank line (decoded by `decoder.finish()`) succeeds.
+    let trailing_stop_body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tail_stop\",\"usage\":{\"input_tokens\":50}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":\"Finished cleanly.\",\"signature\":\"sig_tail\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"compaction\"},\"usage\":{\"output_tokens\":20}}\n\n",
+        "data: {\"type\":\"message_stop\"}"
+    );
+    let tail_provider = AnthropicMessagesProvider::new(
+        base_config(),
+        Arc::new(MockBroker::queued(vec![Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: trailing_stop_body.as_bytes().to_vec(),
+            final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+            redirect_count: 0,
+        })])),
+    )
+    .unwrap();
+    let tail_res = tail_provider
+        .compact_remote(&plan, &compact_opts)
+        .await
+        .expect("compaction SSE with trailing message_stop must succeed");
+    assert_eq!(tail_res.summary, "Finished cleanly.");
+
+    // 3. Abnormal JSON and SSE `stop_reason` values fail closed and never persist to replay_store.
+    for abnormal in [
+        "refusal",
+        "sensitive",
+        "cancelled",
+        "guardrail_intervened",
+        "",
+    ] {
+        let json_store = Arc::new(InMemoryReplayPayloadStore::new());
+        let json_provider = AnthropicMessagesProvider::new(
+            base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+            Arc::new(MockBroker::queued(vec![Ok(ok_json_response(
+                &json!({
+                    "id": "msg_abnormal_json",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "compaction",
+                        "content": "Should not be persisted",
+                        "signature": "sig_bad"
+                    }],
+                    "stop_reason": abnormal
+                }),
+                BTreeMap::new(),
+            ))])),
+        )
+        .unwrap()
+        .with_replay_store(json_store.clone());
+        assert!(
+            json_provider
+                .compact_remote(&plan, &compact_opts)
+                .await
+                .is_err(),
+            "JSON compaction with stop_reason={abnormal:?} must fail closed"
+        );
+        assert!(
+            json_store.is_empty(),
+            "JSON compaction with stop_reason={abnormal:?} must not persist replay attachment"
+        );
+
+        let sse_store = Arc::new(InMemoryReplayPayloadStore::new());
+        let sse_provider = AnthropicMessagesProvider::new(
+            base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+            Arc::new(MockBroker::queued(vec![Ok(sse_response(
+                &[
+                    json!({
+                        "type": "message_start",
+                        "message": { "id": "msg_abnormal_sse", "usage": { "input_tokens": 10 } }
+                    }),
+                    json!({
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "compaction",
+                            "content": "Should not be persisted",
+                            "signature": "sig_bad_sse"
+                        }
+                    }),
+                    json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": abnormal },
+                        "usage": { "output_tokens": 5 }
+                    }),
+                    json!({ "type": "message_stop" }),
+                ],
+                BTreeMap::new(),
+            ))])),
+        )
+        .unwrap()
+        .with_replay_store(sse_store.clone());
+        assert!(
+            sse_provider
+                .compact_remote(&plan, &compact_opts)
+                .await
+                .is_err(),
+            "SSE compaction with stop_reason={abnormal:?} must fail closed"
+        );
+        assert!(
+            sse_store.is_empty(),
+            "SSE compaction with stop_reason={abnormal:?} must not persist replay attachment"
+        );
+    }
+
+    // 4. Non-string `stop_reason` in both JSON and SSE fails closed.
+    let non_str_json_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let non_str_json_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        Arc::new(MockBroker::queued(vec![Ok(ok_json_response(
+            &json!({
+                "id": "msg_non_str_json",
+                "type": "message",
+                "content": [{
+                    "type": "compaction",
+                    "content": "Summary",
+                    "signature": "sig_ns"
+                }],
+                "stop_reason": 123
+            }),
+            BTreeMap::new(),
+        ))])),
+    )
+    .unwrap()
+    .with_replay_store(non_str_json_store.clone());
+    assert!(matches!(
+        non_str_json_provider
+            .compact_remote(&plan, &compact_opts)
+            .await,
+        Err(AnthropicError::MalformedResponse(_))
+    ));
+    assert!(non_str_json_store.is_empty());
+
+    let non_str_sse_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let non_str_sse_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        Arc::new(MockBroker::queued(vec![Ok(sse_response(
+            &[
+                json!({
+                    "type": "message_start",
+                    "message": { "id": "msg_non_str_sse" }
+                }),
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {
+                        "type": "compaction",
+                        "content": "Summary",
+                        "signature": "sig_ns_sse"
+                    }
+                }),
+                json!({
+                    "type": "message_delta",
+                    "delta": { "stop_reason": true }
+                }),
+                json!({ "type": "message_stop" }),
+            ],
+            BTreeMap::new(),
+        ))])),
+    )
+    .unwrap()
+    .with_replay_store(non_str_sse_store.clone());
+    assert!(matches!(
+        non_str_sse_provider
+            .compact_remote(&plan, &compact_opts)
+            .await,
+        Err(AnthropicError::MalformedResponse(_))
+    ));
+    assert!(non_str_sse_store.is_empty());
+}
+
+#[tokio::test]
+async fn remote_compaction_unsigned_and_legacy_blocks_advertise_matching_betas_on_replay() {
+    // 1. Unsigned compaction block (neither `signature` nor `encrypted_content`) must advertise
+    //    `compact-2026-09-04` when replayed.
+    let raw_unsigned = r#"{"type":"compaction","content":"Unsigned remote compaction summary."}"#;
+    let unsigned_body = format!(
+        "{{\"id\":\"msg_unsigned_compact\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{raw_unsigned}],\"stop_reason\":\"compaction\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":20}}}}"
+    );
+    let unsigned_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let unsigned_provider = AnthropicMessagesProvider::new(
+        base_config(),
+        Arc::new(MockBroker::queued(vec![Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: unsigned_body.into_bytes(),
+            final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+            redirect_count: 0,
+        })])),
+    )
+    .unwrap()
+    .with_replay_store(unsigned_store.clone());
+
+    let compacted = unsigned_provider
+        .compact_remote(
+            &text_plan("Compact without signature"),
+            &AnthropicCompactionOptions::new(),
+        )
+        .await
+        .expect("unsigned compaction response should parse cleanly");
+    assert!(!compacted.is_signed);
+    assert!(!compacted.is_legacy_encrypted);
+
+    let mut follow_up = text_plan("Continue after unsigned compaction");
+    follow_up.messages[0].entry_id = 2;
+    follow_up.turn_id = TurnId::new(2);
+    follow_up.replay_attachments = vec![compacted.replay_attachment];
+
+    let encoded_unsigned = encode_messages_request_with_options(
+        &base_config(),
+        &follow_up,
+        &EncodeOptions::new().with_replay_store(unsigned_store.as_ref()),
+    )
+    .unwrap();
+    assert!(
+        encoded_unsigned
+            .required_betas
+            .iter()
+            .any(|beta| beta == COMPACTION_BETA),
+        "replaying unsigned compaction block must advertise {COMPACTION_BETA}"
+    );
+    assert!(
+        std::str::from_utf8(&encoded_unsigned.body_bytes)
+            .unwrap()
+            .contains(raw_unsigned)
+    );
+
+    // 2. Legacy encrypted compaction block advertises `compact-2026-01-12`.
+    let raw_legacy =
+        r#"{"type":"compaction","content":"Legacy summary.","encrypted_content":"enc_blob_xyz"}"#;
+    let legacy_body = format!(
+        "{{\"id\":\"msg_legacy_compact\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{raw_legacy}],\"stop_reason\":\"compaction\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":20}}}}"
+    );
+    let legacy_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let legacy_provider = AnthropicMessagesProvider::new(
+        base_config(),
+        Arc::new(MockBroker::queued(vec![Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: legacy_body.into_bytes(),
+            final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+            redirect_count: 0,
+        })])),
+    )
+    .unwrap()
+    .with_replay_store(legacy_store.clone());
+
+    let legacy_res = legacy_provider
+        .compact_remote(
+            &text_plan("Compact legacy encrypted"),
+            &AnthropicCompactionOptions::new(),
+        )
+        .await
+        .expect("legacy encrypted compaction response should parse cleanly");
+    assert!(!legacy_res.is_signed);
+    assert!(legacy_res.is_legacy_encrypted);
+
+    let mut legacy_follow_up = text_plan("Continue after legacy compaction");
+    legacy_follow_up.messages[0].entry_id = 2;
+    legacy_follow_up.turn_id = TurnId::new(2);
+    legacy_follow_up.replay_attachments = vec![legacy_res.replay_attachment];
+
+    let encoded_legacy = encode_messages_request_with_options(
+        &base_config(),
+        &legacy_follow_up,
+        &EncodeOptions::new().with_replay_store(legacy_store.as_ref()),
+    )
+    .unwrap();
+    assert!(
+        encoded_legacy
+            .required_betas
+            .iter()
+            .any(|beta| beta == LEGACY_COMPACTION_BETA)
+    );
+}
+
+#[test]
+fn slow_mode_header_parser_recognizes_standalone_weekly_reset_and_overage_in_use() {
+    let weekly_only = parse_anthropic_slow_mode_headers(&BTreeMap::from([(
+        "anthropic-ratelimit-unified-7d-reset".to_owned(),
+        "1780900000".to_owned(),
+    )]))
+    .expect("standalone 7d reset header must produce AnthropicSlowModeSignal");
+    assert_eq!(weekly_only.weekly_reset_at_sec, Some(1_780_900_000));
+    assert!(!weekly_only.overage_in_use);
+
+    let overage_only = parse_anthropic_slow_mode_headers(&BTreeMap::from([(
+        "anthropic-ratelimit-unified-overage-in-use".to_owned(),
+        "true".to_owned(),
+    )]))
+    .expect("standalone overage-in-use=true header must produce AnthropicSlowModeSignal");
+    assert!(overage_only.overage_in_use);
+    assert_eq!(overage_only.weekly_reset_at_sec, None);
+
+    assert_eq!(
+        parse_anthropic_slow_mode_headers(&BTreeMap::from([(
+            "anthropic-ratelimit-unified-overage-in-use".to_owned(),
+            "false".to_owned(),
+        )])),
+        None
+    );
+}
+
+#[test]
+fn quota_usage_payload_deduplicates_weekly_scoped_against_top_level_opus_and_sonnet() {
+    let payload = json!({
+        "seven_day_opus": { "utilization": 40.0, "resets_at": "2026-12-31T00:00:00Z" },
+        "seven_day_sonnet": { "utilization": 25.0, "resets_at": "2026-12-31T00:00:00Z" },
+        "limits": [
+            {
+                "kind": "weekly_scoped",
+                "percent": 99.0,
+                "resets_at": "2026-12-31T00:00:00Z",
+                "scope": { "model": { "display_name": "Opus" } }
+            },
+            {
+                "kind": "weekly_scoped",
+                "percent": 88.0,
+                "resets_at": "2026-12-31T00:00:00Z",
+                "scope": { "model": { "display_name": "Sonnet" } }
+            },
+            {
+                "kind": "weekly_scoped",
+                "percent": 15.0,
+                "resets_at": "2026-12-31T00:00:00Z",
+                "scope": { "model": { "display_name": "Haiku" } }
+            }
+        ]
+    })
+    .to_string();
+
+    let snap =
+        AnthropicQuotaFetcher::parse_usage_payload(payload.as_bytes(), 1_760_000_000_000, None)
+            .unwrap()
+            .unwrap();
+
+    let opus_rows: Vec<_> = snap
+        .limits
+        .iter()
+        .filter(|lim| lim.id == "anthropic:7d:opus")
+        .collect();
+    let sonnet_rows: Vec<_> = snap
+        .limits
+        .iter()
+        .filter(|lim| lim.id == "anthropic:7d:sonnet")
+        .collect();
+    let haiku_rows: Vec<_> = snap
+        .limits
+        .iter()
+        .filter(|lim| lim.id == "anthropic:7d:haiku")
+        .collect();
+
+    assert_eq!(opus_rows.len(), 1, "must not duplicate anthropic:7d:opus");
+    assert_eq!(opus_rows[0].used, Some(40.0));
+    assert_eq!(
+        sonnet_rows.len(),
+        1,
+        "must not duplicate anthropic:7d:sonnet"
+    );
+    assert_eq!(sonnet_rows[0].used, Some(25.0));
+    assert_eq!(haiku_rows.len(), 1);
+    assert_eq!(haiku_rows[0].used, Some(15.0));
 }
