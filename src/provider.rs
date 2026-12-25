@@ -4,17 +4,14 @@
 
 use std::{
     collections::BTreeMap,
-    future::{Future, poll_fn},
-    pin::pin,
     sync::{Arc, Mutex},
-    task::Poll,
     time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     CredentialScope, HttpBrokerRequest, LogicalCallId, ModelRequestOptions, ProjectionConstraints,
-    ProviderEvent, ProviderRequestPlan, ProviderTurnResult,
+    ProviderEvent, ProviderRequestPlan, ProviderTurnResult, ServiceTier,
 };
 use oms_provider_support::{
     ImagePayloadResolver, PreDeltaAttemptOutcome, PreDeltaRetryError, ResponseBody, RetryPolicy,
@@ -24,6 +21,12 @@ use oms_provider_support::{
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
 
+mod retry;
+
+use self::retry::{
+    SlowModeTurnBudget, classify_broker_error, classify_broker_error_generic,
+    classify_compaction_parse_error, classify_parse_error, sleep_or_receiver_closed,
+};
 use crate::{
     compaction::{
         AnthropicCompactionOptions, AnthropicCompactionResult, EncodedCompactionRequest,
@@ -51,8 +54,7 @@ use crate::{
     replay::{InMemoryReplayPayloadStore, ReplayPayloadStore},
     slow_mode::{
         ANTHROPIC_SLOW_USAGE_LIMIT, ANTHROPIC_USAGE_LIMIT_HEADER, AnthropicSlowModeFailure,
-        AnthropicSlowModeHooks, AnthropicSlowModeSignal, MAX_SLOW_MODE_CAPACITY_ATTEMPTS,
-        MAX_SLOW_MODE_WAIT_MS, parse_anthropic_slow_mode_headers,
+        AnthropicSlowModeHooks, AnthropicSlowModeSignal, parse_anthropic_slow_mode_headers,
     },
     stream_filter::{AnthropicStreamFilterConfig, StreamFilterReport},
 };
@@ -297,10 +299,7 @@ impl AnthropicMessagesProvider {
                     ANTHROPIC_USAGE_LIMIT_HEADER.to_owned(),
                     ANTHROPIC_SLOW_USAGE_LIMIT.to_owned(),
                 );
-            } else if !encoded
-                .extra_headers
-                .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER)
-            {
+            } else {
                 headers.remove(ANTHROPIC_USAGE_LIMIT_HEADER);
             }
         }
@@ -577,13 +576,35 @@ impl AnthropicMessagesProvider {
         let policy = self.config.retry_policy;
         let cancel = CancelSignal::never();
         let sleep_tx = event_tx.clone();
+        let slow_budget = SlowModeTurnBudget::default();
+        let request_opted_into_slow = encoded
+            .extra_headers
+            .get(ANTHROPIC_USAGE_LIMIT_HEADER)
+            .is_some_and(|val| val.eq_ignore_ascii_case(ANTHROPIC_SLOW_USAGE_LIMIT));
+        let explicit_fast_tier = matches!(
+            options.service_tier,
+            ServiceTier::Fast | ServiceTier::UltraFast
+        );
+        let slow_hooks_eligible = self.slow_mode_hooks.is_some()
+            && (request_opted_into_slow
+                || (self.config.auth_mode == AnthropicAuthMode::OAuthBearer
+                    && !explicit_fast_tier));
 
         let prepared = execute_pre_delta_with_retry(
             &policy,
             &cancel,
             self.clock.as_ref(),
             |delay| sleep_or_receiver_closed(delay, sleep_tx.clone()),
-            |_attempt_number| self.execute_single_attempt(&plan, &encoded, &policy, &event_tx),
+            |_attempt_number| {
+                self.execute_single_attempt(
+                    &plan,
+                    &encoded,
+                    &policy,
+                    slow_hooks_eligible,
+                    &slow_budget,
+                    &event_tx,
+                )
+            },
         )
         .await
         .map_err(|retry_err| match retry_err {
@@ -602,14 +623,11 @@ impl AnthropicMessagesProvider {
         plan: &ProviderRequestPlan,
         encoded: &EncodedMessagesRequest,
         policy: &RetryPolicy,
+        slow_hooks_eligible: bool,
+        slow_budget: &SlowModeTurnBudget,
         event_tx: &mpsc::Sender<ProviderEvent>,
     ) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
-        let mut slow_waited_ms: u64 = 0;
-        let mut slow_attempts: u32 = 0;
         let slow_lane = self.config.account_affinity.as_str();
-        let slow_hooks_eligible = self.slow_mode_hooks.is_some()
-            && (self.config.auth_mode == AnthropicAuthMode::OAuthBearer
-                || self.config.slow_mode.is_enabled());
 
         loop {
             if event_tx.is_closed() {
@@ -623,14 +641,13 @@ impl AnthropicMessagesProvider {
             } else {
                 None
             };
-            let sent_slow = slow_header_override.unwrap_or_else(|| {
-                encoded
-                    .extra_headers
-                    .contains_key(ANTHROPIC_USAGE_LIMIT_HEADER)
-            });
 
             let http_req =
                 self.build_http_request_with_slow_override(encoded, slow_header_override);
+            let sent_slow = http_req
+                .headers
+                .get(ANTHROPIC_USAGE_LIMIT_HEADER)
+                .is_some_and(|val| val.eq_ignore_ascii_case(ANTHROPIC_SLOW_USAGE_LIMIT));
 
             let response = match self.http_broker.execute_http_stream(http_req).await {
                 Ok(resp) => resp,
@@ -657,6 +674,7 @@ impl AnthropicMessagesProvider {
 
                     if slow_hooks_eligible && (status == 429 || status == 529) {
                         if let Some(ref hooks) = self.slow_mode_hooks {
+                            let (waited_ms, attempts) = slow_budget.capacity_snapshot();
                             let failure = AnthropicSlowModeFailure {
                                 lane: slow_lane.to_owned(),
                                 http_status: Some(status),
@@ -664,30 +682,12 @@ impl AnthropicMessagesProvider {
                                     || provider_code.as_deref() == Some("overloaded_error"),
                                 signal: slow_signal,
                                 sent_slow,
-                                waited_ms: slow_waited_ms,
-                                attempts: slow_attempts,
+                                waited_ms,
+                                attempts,
                             };
                             if let Some(decision) = hooks.on_failure(&failure).await {
-                                let next_waited = if decision.capacity_wait {
-                                    slow_waited_ms.saturating_add(decision.delay_ms)
-                                } else {
-                                    slow_waited_ms
-                                };
-                                let next_attempts = if decision.capacity_wait {
-                                    slow_attempts.saturating_add(1)
-                                } else {
-                                    slow_attempts
-                                };
-                                if next_waited <= MAX_SLOW_MODE_WAIT_MS
-                                    && next_attempts <= MAX_SLOW_MODE_CAPACITY_ATTEMPTS
-                                {
-                                    sleep_or_receiver_closed(
-                                        Duration::from_millis(decision.delay_ms),
-                                        event_tx.clone(),
-                                    )
-                                    .await;
-                                    slow_waited_ms = next_waited;
-                                    slow_attempts = next_attempts;
+                                if let Some(delay) = slow_budget.try_consume(decision) {
+                                    sleep_or_receiver_closed(delay, event_tx.clone()).await;
                                     continue;
                                 }
                             }
@@ -819,104 +819,6 @@ fn merge_safe_extra_headers(
         }
         target.insert(key.clone(), value.clone());
     }
-}
-
-fn classify_broker_error(
-    sdk_err: SdkError,
-    emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
-    let retryable = matches!(sdk_err, SdkError::TimedOut(_) | SdkError::ConnectionLost(_));
-    let error = AnthropicError::Broker(sdk_err);
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
-    }
-}
-
-fn classify_broker_error_generic<T>(
-    sdk_err: SdkError,
-) -> PreDeltaAttemptOutcome<T, AnthropicError> {
-    let retryable = matches!(sdk_err, SdkError::TimedOut(_) | SdkError::ConnectionLost(_));
-    let error = AnthropicError::Broker(sdk_err);
-    if retryable {
-        PreDeltaAttemptOutcome::RetryableError {
-            error,
-            emitted_any_delta: false,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(error)
-    }
-}
-
-fn classify_parse_error(
-    err: AnthropicError,
-    emitted_any_delta: bool,
-) -> PreDeltaAttemptOutcome<PreparedTurn, AnthropicError> {
-    let retryable_sse_error = matches!(
-        &err,
-        AnthropicError::ProviderResponseFailed {
-            code: Some(code),
-            ..
-        } if matches!(
-            code.as_str(),
-            "overloaded_error" | "rate_limit_error" | "api_error"
-        )
-    );
-    if retryable_sse_error {
-        PreDeltaAttemptOutcome::RetryableError {
-            error: err,
-            emitted_any_delta,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(err)
-    }
-}
-
-fn classify_compaction_parse_error(
-    err: AnthropicError,
-) -> PreDeltaAttemptOutcome<AnthropicCompactionResult, AnthropicError> {
-    let retryable_sse_error = matches!(
-        &err,
-        AnthropicError::ProviderResponseFailed {
-            code: Some(code),
-            ..
-        } if matches!(
-            code.as_str(),
-            "overloaded_error" | "rate_limit_error" | "api_error"
-        )
-    );
-    if retryable_sse_error {
-        PreDeltaAttemptOutcome::RetryableError {
-            error: err,
-            emitted_any_delta: false,
-            retry_after: None,
-        }
-    } else {
-        PreDeltaAttemptOutcome::FatalError(err)
-    }
-}
-
-async fn sleep_or_receiver_closed(delay: Duration, event_tx: mpsc::Sender<ProviderEvent>) {
-    if delay.is_zero() || event_tx.is_closed() {
-        return;
-    }
-    let mut sleep_fut = pin!(tokio::time::sleep(delay));
-    let mut closed_fut = pin!(event_tx.closed());
-    poll_fn(|cx| {
-        if closed_fut.as_mut().poll(cx).is_ready() || sleep_fut.as_mut().poll(cx).is_ready() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 #[async_trait]

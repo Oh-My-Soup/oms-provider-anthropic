@@ -776,19 +776,24 @@ fn resolve_service_tier(
     let req_tier = options
         .request_options
         .map_or(ServiceTier::Default, |req_opts| req_opts.service_tier);
-    let explicit_slow = options
-        .slow_mode
-        .unwrap_or_else(|| config.slow_mode.is_enabled());
-    let effective_tier = if req_tier != ServiceTier::Default {
+
+    let base_tier = if req_tier != ServiceTier::Default {
         req_tier
     } else if config.service_tier != ServiceTier::Default {
         config.service_tier
-    } else if explicit_slow {
+    } else if config.slow_mode.is_enabled() {
         ServiceTier::Slow
     } else {
         ServiceTier::Default
     };
-    let slow_lane_active = explicit_slow || effective_tier == ServiceTier::Slow;
+
+    let effective_tier = match options.slow_mode {
+        Some(true) => ServiceTier::Slow,
+        Some(false) if base_tier == ServiceTier::Slow => ServiceTier::Default,
+        Some(false) | None => base_tier,
+    };
+
+    let slow_lane_active = effective_tier == ServiceTier::Slow;
     (effective_tier, slow_lane_active)
 }
 

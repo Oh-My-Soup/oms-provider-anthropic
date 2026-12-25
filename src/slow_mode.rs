@@ -354,7 +354,7 @@ pub fn parse_anthropic_slow_mode_headers(
 
     let overage_in_use =
         find_header_case_insensitive(headers, "anthropic-ratelimit-unified-overage-in-use")
-            .is_some_and(|value| value.trim() == "true");
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
     let overage_allowed =
         matches!(overage_status, Some("allowed" | "allowed_warning")).then_some(true);
 
@@ -382,7 +382,9 @@ pub fn parse_anthropic_slow_mode_headers(
     if !has_slow_facts
         && grace_utilization.is_none()
         && !unified_limit_claim
+        && !overage_in_use
         && five_hour_reset_at_sec.is_none()
+        && weekly_reset_at_sec.is_none()
         && unified_reset_at_sec.is_none()
     {
         return None;
