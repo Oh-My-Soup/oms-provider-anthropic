@@ -22,21 +22,27 @@ use crate::{
         AnthropicReplyBlock, AnthropicSignedBlockKind, ReplayPayloadStore, VerbatimJson,
         VerbatimSignedBlock,
     },
+    stream_filter::{ActiveStreamFilters, AnthropicStreamFilterConfig, StreamFilterReport},
 };
 
+mod blocks;
 mod finish;
 mod replay_attachments;
 mod stream;
 mod tool_calls;
-mod usage;
+pub(crate) mod usage;
 
+use blocks::{
+    apply_filtered_text_to_block, discard_active_text_block, flush_active_text_block,
+    flush_text_block, ingest_content_block,
+};
 use finish::{
     aborted_stop_reason, build_refusal_diagnostic, build_verbatim_thinking_json,
     determine_finish_reason, json_value_kind,
 };
 use replay_attachments::build_replay_attachments;
 pub(crate) use stream::MessagesStreamParser;
-pub use stream::parse_messages_stream;
+pub use stream::{parse_messages_stream, parse_messages_stream_with_filters};
 use tool_calls::{reject_incomplete_call, resolve_tool_use_input, validate_tool_use_batch};
 use usage::UsageAccumulator;
 
@@ -55,6 +61,10 @@ pub struct ParseContext {
 enum BlockState {
     Text {
         text: String,
+        healed_thinking: String,
+        raw_bytes_in: usize,
+        was_healed: bool,
+        flushed: bool,
     },
     Thinking {
         thinking: String,
@@ -101,7 +111,22 @@ struct StreamAccumulator {
     stop_details: Option<Value>,
     usage: UsageAccumulator,
     blocks: BTreeMap<usize, BlockState>,
+    active_text_block_index: Option<usize>,
+    filters: ActiveStreamFilters,
     seen_any_event: bool,
+}
+
+impl StreamAccumulator {
+    fn with_filters(filter_config: AnthropicStreamFilterConfig) -> Self {
+        Self {
+            filters: ActiveStreamFilters::new(filter_config),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_isolated_refusal(&self) -> bool {
+        matches!(self.stop_reason.as_deref(), Some("refusal" | "sensitive"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -175,9 +200,32 @@ async fn process_sse_frame(
                 {
                     acc.response_id = Some(id.to_owned());
                 }
+                if let Some(reason_val) = msg.get("stop_reason") {
+                    match reason_val {
+                        Value::Null => {}
+                        Value::String(reason) => {
+                            acc.stop_reason = Some(reason.clone());
+                        }
+                        other @ (Value::Bool(_)
+                        | Value::Number(_)
+                        | Value::Array(_)
+                        | Value::Object(_)) => {
+                            return Err(AnthropicError::MalformedResponse(format!(
+                                "message_start stop_reason must be a string or null, got {}",
+                                json_value_kind(other)
+                            )));
+                        }
+                    }
+                }
+                if let Some(details) = msg.get("stop_details").filter(|value| !value.is_null()) {
+                    acc.stop_details = Some(details.clone());
+                }
                 if let Some(usage) = msg.get("usage") {
                     acc.usage.ingest(usage);
                 }
+            }
+            if acc.is_isolated_refusal() {
+                discard_active_text_block(acc);
             }
             ensure_acknowledged(acc, ctx, sink).await?;
         }
@@ -225,30 +273,46 @@ async fn process_sse_frame(
                 ));
             };
             let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
-            match delta_type {
-                "text_delta" => {
+            if acc.is_isolated_refusal() {
+                discard_active_text_block(acc);
+                if delta_type == "text_delta" {
                     let piece = delta.get("text").and_then(Value::as_str).unwrap_or("");
                     match acc.blocks.entry(index) {
                         std::collections::btree_map::Entry::Occupied(mut occ) => {
-                            if let BlockState::Text { text } = occ.get_mut() {
+                            if let BlockState::Text { text, .. } = occ.get_mut() {
                                 text.push_str(piece);
                             }
                         }
                         std::collections::btree_map::Entry::Vacant(vac) => {
                             vac.insert(BlockState::Text {
                                 text: piece.to_owned(),
+                                healed_thinking: String::new(),
+                                raw_bytes_in: 0,
+                                was_healed: false,
+                                flushed: true,
                             });
                         }
                     }
-                    if !piece.is_empty() {
-                        sink.send(ProviderEvent::TextDelta {
-                            delta: piece.to_owned(),
-                        })
-                        .await?;
+                }
+                return Ok(false);
+            }
+            if acc.active_text_block_index.is_some() && acc.active_text_block_index != Some(index) {
+                flush_active_text_block(acc, sink).await?;
+            }
+            match delta_type {
+                "text_delta" => {
+                    let piece = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                    if matches!(acc.blocks.get(&index), None | Some(BlockState::Text { .. })) {
+                        acc.active_text_block_index = Some(index);
+                        let filtered = acc.filters.filter_text_delta(piece)?;
+                        apply_filtered_text_to_block(acc, index, piece.len(), filtered, sink)
+                            .await?;
                     }
                 }
 
                 "thinking_delta" => {
+                    // NEVER pass signed Anthropic thinking through StreamMarkupHealer.
+                    // ThinkingLoopDetector strictly observes deltas without altering text/signature.
                     let piece = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
                     match acc.blocks.entry(index) {
                         std::collections::btree_map::Entry::Occupied(mut occ) => {
@@ -273,6 +337,7 @@ async fn process_sse_frame(
                         }
                     }
                     if !piece.is_empty() {
+                        acc.filters.observe_thinking(piece)?;
                         sink.send(ProviderEvent::ReasoningDelta {
                             delta: piece.to_owned(),
                         })
@@ -333,15 +398,17 @@ async fn process_sse_frame(
         }
 
         "content_block_stop" => {
-            // Other blocks need no marker; all are finalized after B4 validation.
             let index = payload
                 .get("index")
                 .and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok());
-            if let Some(BlockState::ToolUse(tu)) =
-                index.and_then(|index| acc.blocks.get_mut(&index))
-            {
-                tu.is_complete = true;
+            if let Some(idx) = index {
+                if acc.active_text_block_index == Some(idx) {
+                    flush_text_block(acc, idx, sink).await?;
+                }
+                if let Some(BlockState::ToolUse(tu)) = acc.blocks.get_mut(&idx) {
+                    tu.is_complete = true;
+                }
             }
         }
 
@@ -352,6 +419,9 @@ async fn process_sse_frame(
             }
             if let Some(usage) = payload.get("usage") {
                 acc.usage.ingest(usage);
+            }
+            if acc.is_isolated_refusal() {
+                discard_active_text_block(acc);
             }
         }
 
@@ -415,8 +485,38 @@ pub async fn parse_messages_body(
     replay_store: Option<&dyn ReplayPayloadStore>,
     event_tx: &mpsc::Sender<ProviderEvent>,
 ) -> Result<ProviderTurnResult, AnthropicError> {
+    let (result, _report) = parse_messages_body_with_filters(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        AnthropicStreamFilterConfig::disabled(),
+        event_tx,
+    )
+    .await?;
+    Ok(result)
+}
+
+/// Parse a non-streaming Anthropic Messages JSON body with configurable
+/// [`AnthropicStreamFilterConfig`], preserving valid signed thinking blocks verbatim.
+pub async fn parse_messages_body_with_filters(
+    json_bytes: &[u8],
+    ctx: &ParseContext,
+    id_alloc: &LogicalCallIdAllocator,
+    replay_store: Option<&dyn ReplayPayloadStore>,
+    filter_config: AnthropicStreamFilterConfig,
+    event_tx: &mpsc::Sender<ProviderEvent>,
+) -> Result<(ProviderTurnResult, StreamFilterReport), AnthropicError> {
     let mut sink = EventGate::passthrough(event_tx);
-    parse_messages_body_into_gate(json_bytes, ctx, id_alloc, replay_store, &mut sink).await
+    parse_messages_body_into_gate(
+        json_bytes,
+        ctx,
+        id_alloc,
+        replay_store,
+        filter_config,
+        &mut sink,
+    )
+    .await
 }
 
 pub(crate) async fn parse_messages_body_into_gate(
@@ -424,8 +524,9 @@ pub(crate) async fn parse_messages_body_into_gate(
     ctx: &ParseContext,
     id_alloc: &LogicalCallIdAllocator,
     replay_store: Option<&dyn ReplayPayloadStore>,
+    filter_config: AnthropicStreamFilterConfig,
     sink: &mut EventGate<'_>,
-) -> Result<ProviderTurnResult, AnthropicError> {
+) -> Result<(ProviderTurnResult, StreamFilterReport), AnthropicError> {
     if json_bytes.len() > MAX_SSE_BODY_BYTES {
         return Err(AnthropicError::MalformedResponse(format!(
             "Anthropic JSON body length {} exceeds maximum allowed {} bytes",
@@ -447,6 +548,7 @@ pub(crate) async fn parse_messages_body_into_gate(
         response_id: env.id.filter(|text| !text.trim().is_empty()),
         stop_reason: env.stop_reason,
         stop_details: env.stop_details,
+        filters: ActiveStreamFilters::new(filter_config),
         ..StreamAccumulator::default()
     };
 
@@ -462,185 +564,18 @@ pub(crate) async fn parse_messages_body_into_gate(
         }
     }
 
+    if !acc.is_isolated_refusal() {
+        flush_active_text_block(&mut acc, sink).await?;
+    }
     finalize_turn(acc, ctx, replay_store, sink).await
 }
 
-async fn ingest_content_block(
-    acc: &mut StreamAccumulator,
-    index: usize,
-    raw_block_box: Box<RawValue>,
-    id_alloc: &LogicalCallIdAllocator,
-    sink: &mut EventGate<'_>,
-    is_complete: bool,
-) -> Result<(), AnthropicError> {
-    let parsed: Value = serde_json::from_str(raw_block_box.get()).map_err(|error| {
-        AnthropicError::MalformedResponse(format!("invalid content_block JSON: {error}"))
-    })?;
-
-    let block_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
-    match block_type {
-        "text" => {
-            let initial_text = parsed
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if !initial_text.is_empty() {
-                sink.send(ProviderEvent::TextDelta {
-                    delta: initial_text.clone(),
-                })
-                .await?;
-            }
-            acc.blocks
-                .insert(index, BlockState::Text { text: initial_text });
-        }
-
-        "thinking" => {
-            let thinking = parsed
-                .get("thinking")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let signature = parsed
-                .get("signature")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .map(ToOwned::to_owned);
-            if !thinking.is_empty() {
-                sink.send(ProviderEvent::ReasoningDelta {
-                    delta: thinking.clone(),
-                })
-                .await?;
-            }
-            acc.blocks.insert(
-                index,
-                BlockState::Thinking {
-                    thinking,
-                    signature,
-                    signature_delta_started: false,
-                    received_any_delta: false,
-                    initial_raw_block: Some(VerbatimJson::from_raw_value(raw_block_box)),
-                },
-            );
-        }
-
-        "redacted_thinking" => {
-            let data = parsed
-                .get("data")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            if data.is_empty() {
-                return Err(AnthropicError::MalformedResponse(
-                    "redacted_thinking block missing non-empty data".to_owned(),
-                ));
-            }
-            acc.blocks.insert(
-                index,
-                BlockState::RedactedThinking {
-                    data,
-                    raw_block: VerbatimJson::from_raw_value(raw_block_box),
-                },
-            );
-        }
-
-        "compaction" => {
-            let content = parsed.get("content").and_then(Value::as_str).unwrap_or("");
-            if content.is_empty() {
-                return Err(AnthropicError::MalformedResponse(
-                    "compaction block missing non-empty content".to_owned(),
-                ));
-            }
-            if let Some(tc) = parsed.get("tool_changes") {
-                let valid = tc
-                    .as_array()
-                    .is_some_and(|arr| arr.iter().all(Value::is_object));
-                if !valid {
-                    return Err(AnthropicError::MalformedResponse(
-                        "compaction block tool_changes must be an array of JSON objects".to_owned(),
-                    ));
-                }
-            }
-            let is_signed = parsed
-                .get("signature")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty());
-            let is_legacy_encrypted = parsed
-                .get("encrypted_content")
-                .and_then(Value::as_str)
-                .is_some_and(|text| !text.is_empty());
-
-            acc.blocks.insert(
-                index,
-                BlockState::Compaction {
-                    is_signed,
-                    is_legacy_encrypted,
-                    raw_block: VerbatimJson::from_raw_value(raw_block_box),
-                },
-            );
-        }
-
-        "tool_use" => {
-            let logical_call_id = id_alloc.allocate()?;
-            let raw_id = parsed
-                .get("id")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let tool_name = parsed
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let initial_input = parsed
-                .get("input")
-                .filter(|value| !value.is_null())
-                .cloned();
-            acc.blocks.insert(
-                index,
-                BlockState::ToolUse(PendingToolUse {
-                    logical_call_id,
-                    raw_id,
-                    tool_name,
-                    input_buf: String::new(),
-                    initial_input,
-                    is_complete,
-                }),
-            );
-        }
-
-        "server_tool_use" => {
-            let logical_call_id = id_alloc.allocate()?;
-            let tool_name = parsed
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("server_tool_use")
-                .to_owned();
-            let initial_input = parsed.get("input").cloned();
-            acc.blocks.insert(
-                index,
-                BlockState::ServerToolUse {
-                    logical_call_id,
-                    tool_name,
-                    input_buf: String::new(),
-                    initial_input,
-                },
-            );
-        }
-
-        _ => {
-            acc.blocks.insert(index, BlockState::Ignored);
-        }
-    }
-
-    Ok(())
-}
-
 async fn finalize_turn(
-    acc: StreamAccumulator,
+    mut acc: StreamAccumulator,
     ctx: &ParseContext,
     replay_store: Option<&dyn ReplayPayloadStore>,
     sink: &mut EventGate<'_>,
-) -> Result<ProviderTurnResult, AnthropicError> {
+) -> Result<(ProviderTurnResult, StreamFilterReport), AnthropicError> {
     let usage = acc.usage.to_token_usage();
     let has_usage = acc.usage.seen;
 
@@ -651,7 +586,7 @@ async fn finalize_turn(
     // refused client tool calls into ordinary user-visible `assistant_content`
     // or `tool_calls`.
     // ------------------------------------------------------------------------
-    if matches!(acc.stop_reason.as_deref(), Some("refusal" | "sensitive")) {
+    if acc.is_isolated_refusal() {
         let is_sensitive = acc.stop_reason.as_deref() == Some("sensitive");
         let (provider_code, diagnostic_msg) = build_refusal_diagnostic(
             acc.stop_reason.as_deref(),
@@ -682,7 +617,7 @@ async fn finalize_turn(
             continuation: None,
         };
         sink.send(ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
+        return Ok((result, acc.filters.report()));
     }
 
     // ------------------------------------------------------------------------
@@ -695,8 +630,20 @@ async fn finalize_turn(
         let mut assistant_content: Vec<ContentBlock> = Vec::new();
         for state in acc.blocks.into_values() {
             match state {
-                BlockState::Text { text } if !text.is_empty() => {
-                    assistant_content.push(ContentBlock::Text { text });
+                BlockState::Text {
+                    text,
+                    healed_thinking,
+                    ..
+                } => {
+                    if !healed_thinking.is_empty() {
+                        assistant_content.push(ContentBlock::Reasoning {
+                            text: healed_thinking,
+                            signature: None,
+                        });
+                    }
+                    if !text.is_empty() {
+                        assistant_content.push(ContentBlock::Text { text });
+                    }
                 }
                 BlockState::Thinking { thinking, .. } if !thinking.is_empty() => {
                     assistant_content.push(ContentBlock::Reasoning {
@@ -704,8 +651,7 @@ async fn finalize_turn(
                         signature: None,
                     });
                 }
-                BlockState::Text { .. }
-                | BlockState::Thinking { .. }
+                BlockState::Thinking { .. }
                 | BlockState::RedactedThinking { .. }
                 | BlockState::ToolUse(_)
                 | BlockState::ServerToolUse { .. }
@@ -728,8 +674,12 @@ async fn finalize_turn(
             continuation: None,
         };
         sink.send(ProviderEvent::Completed(result.clone())).await?;
-        return Ok(result);
+        return Ok((result, acc.filters.report()));
     }
+
+    // Run final EOF check on ThinkingLoopDetector (if enabled).
+    acc.filters.finish_thinking_loop()?;
+    let filter_report = acc.filters.report();
 
     // ------------------------------------------------------------------------
     // RFC-0001 B4: Validate native `tool_use.id` correlation across the ENTIRE
@@ -748,15 +698,33 @@ async fn finalize_turn(
 
     for (block_index, state) in acc.blocks {
         match state {
-            BlockState::Text { text } => {
+            BlockState::Text {
+                text,
+                healed_thinking,
+                raw_bytes_in,
+                was_healed,
+                ..
+            } => {
+                let healed = was_healed || raw_bytes_in != text.len();
+                if !healed_thinking.is_empty() {
+                    assistant_content.push(ContentBlock::Reasoning {
+                        text: healed_thinking,
+                        signature: None,
+                    });
+                }
                 if !text.is_empty() {
-                    layout.push(if text.trim().is_empty() {
-                        // The encoder leaves it out.
+                    layout.push(if healed || text.trim().is_empty() {
+                        // Either the encoder omits whitespace-only text, or StreamMarkupHealer
+                        // modified this text block relative to raw wire bytes so any *later*
+                        // signed block must not assume identical bytes (all earlier signed
+                        // blocks remain preserved verbatim).
                         AnthropicReplyBlock::Omitted
                     } else {
                         content_layout(&text_block(&text))?
                     });
                     assistant_content.push(ContentBlock::Text { text });
+                } else if healed {
+                    layout.push(AnthropicReplyBlock::Omitted);
                 }
             }
 
@@ -935,7 +903,7 @@ async fn finalize_turn(
     };
 
     sink.send(ProviderEvent::Completed(result.clone())).await?;
-    Ok(result)
+    Ok((result, filter_report))
 }
 
 async fn ensure_acknowledged(

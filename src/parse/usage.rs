@@ -4,8 +4,8 @@ use oms_contracts::TokenUsage;
 use serde_json::Value;
 
 #[derive(Debug, Default)]
-pub(super) struct UsageAccumulator {
-    pub(super) seen: bool,
+pub(crate) struct UsageAccumulator {
+    pub(crate) seen: bool,
     uncached_input_tokens: u64,
     cache_creation_input_tokens: u64,
     cache_read_input_tokens: u64,
@@ -14,7 +14,7 @@ pub(super) struct UsageAccumulator {
 }
 
 impl UsageAccumulator {
-    pub(super) fn ingest(&mut self, val: &Value) {
+    pub(crate) fn ingest(&mut self, val: &Value) {
         if !val.is_object() {
             return;
         }
@@ -66,7 +66,7 @@ impl UsageAccumulator {
         }
     }
 
-    pub(super) fn to_token_usage(&self) -> TokenUsage {
+    pub(crate) fn to_token_usage(&self) -> TokenUsage {
         let total_input = self
             .uncached_input_tokens
             .saturating_add(self.cache_creation_input_tokens)
