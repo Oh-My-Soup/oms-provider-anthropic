@@ -15,7 +15,10 @@
 //! - Ephemeral cache breakpoints are planned and applied via [`crate::cache`] respecting the
 //!   hard 4-breakpoint cap and ~20-block lookback window.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+};
 
 use oms_contracts::{
     CacheRetention, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
@@ -55,9 +58,9 @@ mod reply;
 mod tool_results;
 
 pub use images::{
-    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES,
+    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_BYTES,
     ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
-    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ANTHROPIC_REQUEST_NON_IMAGE_HEADROOM_BYTES,
 };
 use images::{ImageSlotKey, encode_image_slot, pre_resolve_newest_images};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
@@ -148,14 +151,12 @@ pub const fn anthropic_service_tier(service_tier: ServiceTier) -> Option<&'stati
 }
 
 /// Output of [`encode_messages_request`] / [`encode_messages_request_with_options`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EncodedMessagesRequest {
     /// Exact serialized wire UTF-8 JSON bytes sent directly to `HttpCredentialBroker`,
     /// preserving verbatim signed blocks (`thinking`, `redacted_thinking`, `compaction`,
     /// and `tool_changes`) byte-for-byte with zero reformatting or key reordering.
     pub body_bytes: Vec<u8>,
-    /// Parsed JSON view of `body_bytes` for structured inspection and diagnostics.
-    pub body: Value,
     /// Computed 4-breakpoint, 20-block lookback cache plan applied to this request.
     pub cache_plan: CacheBreakpointPlan,
     /// Deduplicated `anthropic-beta` header tokens required for this request.
@@ -176,6 +177,36 @@ pub struct EncodedMessagesRequest {
     pub compatibility_key: ReplayCompatibilityKey,
     /// Number of foreign or incompatible `ReplayAttachment`s safely stripped/ignored.
     pub stripped_foreign_attachments: usize,
+}
+
+impl EncodedMessagesRequest {
+    /// Parse the structured request body on demand without retaining a second copy of inline
+    /// base64 image payloads in every encoded request.
+    pub fn body(&self) -> Result<Value, AnthropicError> {
+        serde_json::from_slice(&self.body_bytes)
+            .map_err(|error| AnthropicError::Json(error.to_string()))
+    }
+}
+
+impl fmt::Debug for EncodedMessagesRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EncodedMessagesRequest")
+            .field("body_bytes_len", &self.body_bytes.len())
+            .field("cache_plan", &self.cache_plan)
+            .field("required_betas", &self.required_betas)
+            .field("extra_headers", &self.extra_headers)
+            .field("effective_service_tier", &self.effective_service_tier)
+            .field("next_projection_digest", &self.next_projection_digest)
+            .field("prefix_digest", &self.prefix_digest)
+            .field("covered_entries", &self.covered_entries)
+            .field("compatibility_key", &self.compatibility_key)
+            .field(
+                "stripped_foreign_attachments",
+                &self.stripped_foreign_attachments,
+            )
+            .finish()
+    }
 }
 
 /// Resolve the effective model name (`plan.model` falls back to `config.model`).
@@ -256,6 +287,16 @@ pub(crate) fn encode_messages_request_internal(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| effective_model(config, plan));
+    if model_name.is_empty()
+        || model_name != model_name.trim()
+        || model_name.chars().any(char::is_whitespace)
+        || model_name.chars().any(char::is_control)
+    {
+        return Err(AnthropicError::InvalidConfig(
+            "effective model must be non-empty and contain no whitespace or control characters"
+                .to_owned(),
+        ));
+    }
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
         if let Some(sampling) = request_options.sampling.as_ref() {
@@ -574,6 +615,11 @@ pub(crate) fn encode_messages_request_internal(
             }
         }
     }
+    if wire_messages.is_empty() {
+        return Err(AnthropicError::InvalidConfig(
+            "Anthropic Messages requests require at least one user or assistant message".to_owned(),
+        ));
+    }
 
     if turn_local_idx >= plan.messages.len() {
         push_user_texts(&mut wire_messages, &contributions.turn_local);
@@ -703,12 +749,9 @@ pub(crate) fn encode_messages_request_internal(
 
     let body_bytes = serde_json::to_vec(&wire_request)
         .map_err(|error| AnthropicError::Json(error.to_string()))?;
-    let body: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|error| AnthropicError::Json(error.to_string()))?;
 
     Ok(EncodedMessagesRequest {
         body_bytes,
-        body,
         cache_plan,
         required_betas,
         extra_headers,

@@ -6,7 +6,7 @@ use oms_contracts::{ContractError, LogicalCallId};
 use oms_provider_support::{
     ErrorCodeField, ImageEncodeError, JsonErrorFormat, LogicalCallIdsExhausted,
     ReplayDigestMismatch, StreamReceiverClosed, ThinkingLoopDetection, ThinkingLoopKind,
-    UnresolvedContribution, WireCallIdConflict,
+    UnresolvedContribution, WireCallIdConflict, is_retryable_http_status,
 };
 use oms_sdk::SdkError;
 use thiserror::Error;
@@ -197,16 +197,8 @@ impl From<AnthropicError> for SdkError {
                 ref code,
                 ref message,
             } => {
-                let (status, retryable) = match code.as_deref() {
-                    Some("rate_limit_error") => (429, true),
-                    Some("overloaded_error") => (529, true),
-                    Some("api_error") => (500, true),
-                    Some("authentication_error") => (401, false),
-                    Some("permission_error") => (403, false),
-                    Some("not_found_error") => (404, false),
-                    Some("request_too_large") => (413, false),
-                    _ => (400, false),
-                };
+                let status = anthropic_error_status(code.as_deref());
+                let retryable = is_retryable_http_status(status);
                 let context_overflow =
                     is_anthropic_context_overflow(status, code.as_deref(), message);
                 Self::ProviderRejected {
@@ -237,6 +229,25 @@ impl From<AnthropicError> for SdkError {
             | AnthropicError::Json(_)
             | AnthropicError::ThinkingLoopDetected { .. } => Self::Internal(err.to_string()),
         }
+    }
+}
+
+/// Map Anthropic error payload types to their HTTP-equivalent status.
+///
+/// This is shared by buffered/SSE conversion and retry classification so stream errors cannot
+/// drift from ordinary HTTP status behavior.
+pub(crate) fn anthropic_error_status(code: Option<&str>) -> u16 {
+    match code {
+        Some("billing_error") => 402,
+        Some("authentication_error") => 401,
+        Some("permission_error") => 403,
+        Some("not_found_error") => 404,
+        Some("request_too_large") => 413,
+        Some("rate_limit_error") => 429,
+        Some("api_error") => 500,
+        Some("timeout_error") => 504,
+        Some("overloaded_error") => 529,
+        _ => 400,
     }
 }
 

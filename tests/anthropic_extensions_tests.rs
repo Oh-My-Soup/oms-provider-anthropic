@@ -644,7 +644,13 @@ async fn slow_mode_and_extended_context_headers_are_opt_in_and_wire_encoded() {
     // 1. Default config: no service_tier, no anthropic-usage-limit, no context-1m beta.
     let default_encoded =
         encode_messages_request_with_options(&base_config(), &plan, &EncodeOptions::new()).unwrap();
-    assert!(default_encoded.body.get("service_tier").is_none());
+    assert!(
+        default_encoded
+            .body()
+            .unwrap()
+            .get("service_tier")
+            .is_none()
+    );
     assert!(
         !default_encoded
             .extra_headers
@@ -1476,6 +1482,7 @@ async fn stream_markup_healer_cleans_leaked_markup_while_preserving_signed_think
         &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
     )
     .expect("turn 2 replay with preserved signed thinking must succeed");
+    let encoded_turn2_body = encoded_turn2.body().unwrap();
 
     let wire_turn2 = std::str::from_utf8(&encoded_turn2.body_bytes).unwrap();
     assert!(
@@ -1486,7 +1493,7 @@ async fn stream_markup_healer_cleans_leaked_markup_while_preserving_signed_think
         wire_turn2.contains(raw_redacted_block),
         "exact redacted_thinking raw JSON must replay byte-for-byte"
     );
-    let assistant_blocks = encoded_turn2.body["messages"][1]["content"]
+    let assistant_blocks = encoded_turn2_body["messages"][1]["content"]
         .as_array()
         .unwrap();
     assert_eq!(assistant_blocks[0]["type"], "thinking");
@@ -1716,7 +1723,8 @@ async fn stream_markup_healer_preserves_clean_interleaved_signed_thinking_blocks
         &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
     )
     .unwrap();
-    let blocks = encoded.body["messages"][1]["content"].as_array().unwrap();
+    let encoded_body = encoded.body().unwrap();
+    let blocks = encoded_body["messages"][1]["content"].as_array().unwrap();
     assert_eq!(blocks.len(), 4);
     assert_eq!(blocks[0]["signature"], "sig_first_01");
     assert_eq!(blocks[1]["text"], "First clean paragraph.");
@@ -2364,7 +2372,8 @@ fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header
             &EncodeOptions::new().with_request_options(&req_opts),
         )
         .unwrap();
-        assert_eq!(encoded.body["service_tier"], "auto");
+        let body = encoded.body().unwrap();
+        assert_eq!(body["service_tier"], "auto");
         assert!(
             !encoded
                 .extra_headers
@@ -2382,7 +2391,8 @@ fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header
         &EncodeOptions::new().with_slow_mode(false),
     )
     .unwrap();
-    assert!(suppressed.body.get("service_tier").is_none());
+    let suppressed_body = suppressed.body().unwrap();
+    assert!(suppressed_body.get("service_tier").is_none());
     assert!(
         !suppressed
             .extra_headers
@@ -2398,7 +2408,8 @@ fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header
         &EncodeOptions::new().with_slow_mode(true),
     )
     .unwrap();
-    assert_eq!(forced_slow.body["service_tier"], "standard_only");
+    let forced_slow_body = forced_slow.body().unwrap();
+    assert_eq!(forced_slow_body["service_tier"], "standard_only");
     assert_eq!(
         forced_slow
             .extra_headers
@@ -3393,6 +3404,7 @@ async fn stream_markup_healer_invalidates_later_signed_blocks_after_empty_leaked
                 &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
             )
             .expect("follow-up replay must succeed");
+            let encoded_followup_body = encoded_followup.body().unwrap();
 
             let wire_followup = std::str::from_utf8(&encoded_followup.body_bytes).unwrap();
             assert!(
@@ -3408,7 +3420,7 @@ async fn stream_markup_healer_invalidates_later_signed_blocks_after_empty_leaked
                 "later redacted_thinking block after drained empty leaked tag must be omitted (tag={empty_tag:?}, trailing={with_trailing_text}, json={use_json_fallback})"
             );
 
-            let replayed_blocks = encoded_followup.body["messages"][1]["content"]
+            let replayed_blocks = encoded_followup_body["messages"][1]["content"]
                 .as_array()
                 .unwrap();
             assert_eq!(replayed_blocks[0]["type"], "thinking");
@@ -4248,6 +4260,25 @@ fn endpoint_url_validation_rejects_userinfo_controls_traversal_fragments_and_hos
             .expect_err(&format!("cache_touch_endpoint_url must reject {bad_url:?}"));
         assert!(matches!(touch_err, AnthropicError::InvalidConfig(_)));
         assert!(!touch_err.to_string().contains("topsecret"));
+    }
+
+    for credential_url in [
+        "https://proxy.example/v1/messages?api_key=topsecret",
+        "https://proxy.example/v1/messages?access%5Ftoken=topsecret",
+    ] {
+        let compaction_error = AnthropicCompactionOptions::new()
+            .with_endpoint_override(credential_url)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(!compaction_error.contains("topsecret"));
+
+        let quota_error = AnthropicQuotaFetcher::new(base_config(), noop_broker.clone())
+            .unwrap()
+            .with_usage_endpoint(credential_url)
+            .unwrap_err()
+            .to_string();
+        assert!(!quota_error.contains("topsecret"));
     }
 
     // Valid endpoints including query strings, custom ports, and IPv6 literals are accepted.

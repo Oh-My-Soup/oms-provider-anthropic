@@ -414,17 +414,20 @@ impl AnthropicMessagesConfig {
 
     /// Validate structural and security invariants of this configuration.
     pub fn validate(&self) -> Result<(), AnthropicError> {
-        validate_endpoint_url(&self.endpoint_url, "endpoint_url")?;
-        reject_credentials_in_url(&self.endpoint_url)?;
-        if self.model.trim().is_empty() {
+        validate_credential_free_endpoint(&self.endpoint_url, "endpoint_url")?;
+        if self.model.is_empty()
+            || self.model != self.model.trim()
+            || self.model.chars().any(char::is_whitespace)
+            || self.model.chars().any(char::is_control)
+        {
             return Err(AnthropicError::InvalidConfig(
-                "model must not be empty".to_owned(),
+                "model must be non-empty and contain no whitespace or control characters"
+                    .to_owned(),
             ));
         }
-        if self.anthropic_version.trim().is_empty() {
-            return Err(AnthropicError::InvalidConfig(
-                "anthropic_version must not be empty".to_owned(),
-            ));
+        validate_http_header_value("anthropic_version", &self.anthropic_version)?;
+        for beta in &self.extra_betas {
+            validate_beta_token(beta)?;
         }
         if self.compat_class.trim().is_empty() {
             return Err(AnthropicError::InvalidConfig(
@@ -490,26 +493,54 @@ impl AnthropicMessagesConfig {
     }
 }
 
-/// Refuse an endpoint that contains a password or a key, because the endpoint is stored in
-/// [`ReplayCompatibilityKey`].
-fn reject_credentials_in_url(url: &str) -> Result<(), AnthropicError> {
-    let parsed = Url::parse(url)
-        .map_err(|error| AnthropicError::InvalidConfig(format!("invalid endpoint_url: {error}")))?;
+fn validate_http_header_value(field: &str, value: &str) -> Result<(), AnthropicError> {
+    if value.is_empty()
+        || value != value.trim()
+        || value.bytes().any(|byte| byte < 0x21 || byte == 0x7f)
+    {
+        return Err(AnthropicError::InvalidConfig(format!(
+            "{field} must contain only visible non-whitespace header characters"
+        )));
+    }
+    Ok(())
+}
 
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+fn validate_beta_token(value: &str) -> Result<(), AnthropicError> {
+    if value.is_empty()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
         return Err(AnthropicError::InvalidConfig(
-            "endpoint_url must not contain embedded userinfo".to_owned(),
+            "extra_betas entries must be non-empty HTTP tokens without separators or control characters"
+                .to_owned(),
         ));
     }
+    Ok(())
+}
 
+/// Validate an endpoint before it can cross the credential broker boundary, rejecting URL-carried
+/// credentials without ever echoing the URL or query value in diagnostics.
+pub(crate) fn validate_credential_free_endpoint(
+    url: &str,
+    field_name: &str,
+) -> Result<(), AnthropicError> {
+    validate_endpoint_url(url, field_name)?;
+    let parsed = Url::parse(url)
+        .map_err(|_| AnthropicError::InvalidConfig(format!("invalid {field_name}")))?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AnthropicError::InvalidConfig(format!(
+            "{field_name} must not contain embedded userinfo"
+        )));
+    }
     if parsed
         .query_pairs()
         .any(|(name, _)| is_credential_query_param(&name))
     {
-        return Err(AnthropicError::InvalidConfig(
-            "endpoint_url must not contain credentials in the query; use a secret handle"
-                .to_owned(),
-        ));
+        return Err(AnthropicError::InvalidConfig(format!(
+            "{field_name} must not contain credentials in the query; use a secret handle"
+        )));
     }
     Ok(())
 }

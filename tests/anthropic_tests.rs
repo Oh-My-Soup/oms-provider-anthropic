@@ -586,9 +586,10 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
 
     let encoded =
         encode_messages_request_with_options(&config, &plan, &EncodeOptions::new()).unwrap();
+    let body = encoded.body().unwrap();
 
     // 1. Hard 4-breakpoint cap strictly enforced across system + tools + messages!
-    let (total_bp, locations) = count_all_cache_breakpoints(&encoded.body);
+    let (total_bp, locations) = count_all_cache_breakpoints(&body);
     assert_eq!(
         total_bp, MAX_CACHE_BREAKPOINTS,
         "expected exactly 4 breakpoints (system, tools, historical warm prefix, continuation edge), got {locations:?}"
@@ -634,12 +635,12 @@ async fn test_2_four_breakpoint_cap_and_20_block_lookback_parallel_tool_batches(
             .any(|beta| beta == EXTENDED_CACHE_TTL_BETA)
     );
     assert_eq!(
-        encoded.body["system"][0]["cache_control"],
+        body["system"][0]["cache_control"],
         json!({ "type": "ephemeral", "ttl": "1h" })
     );
 
     // 4. Canonical ordering of reversed parallel tool_results was restored!
-    let tool_msg_blocks = encoded.body["messages"][10]["content"].as_array().unwrap();
+    let tool_msg_blocks = body["messages"][10]["content"].as_array().unwrap();
     assert_eq!(tool_msg_blocks.len(), 24);
     assert_eq!(tool_msg_blocks[0]["tool_use_id"], "toolu_par_00");
     assert_eq!(tool_msg_blocks[23]["tool_use_id"], "toolu_par_23");
@@ -900,7 +901,8 @@ async fn test_4_non_empty_error_tool_results_and_refusal_isolation() {
     let encoded_err =
         encode_messages_request_with_options(&default_config(), &err_plan, &EncodeOptions::new())
             .unwrap();
-    let tr_block = &encoded_err.body["messages"][2]["content"][0];
+    let encoded_err_body = encoded_err.body().unwrap();
+    let tr_block = &encoded_err_body["messages"][2]["content"][0];
     assert_eq!(tr_block["type"], "tool_result");
     assert_eq!(tr_block["is_error"], true);
     assert!(
@@ -1386,6 +1388,7 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
         &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
     )
     .unwrap();
+    let body = encoded.body().unwrap();
 
     // 1 system block + 28 message blocks + 1 non-cacheable thinking block = 30 total blocks,
     // while only 29 blocks are cacheable (thinking at flat index 2 is skipped)!
@@ -1393,7 +1396,7 @@ async fn test_8_multiturn_lookback_non_cacheable_skipping_and_error_handling() {
     assert_eq!(encoded.cache_plan.cacheable_block_positions.len(), 29);
     assert!(!encoded.cache_plan.cacheable_block_positions.contains(&2));
     assert!(encoded.cache_plan.lookback_bridge_placed);
-    let (bp_count, _) = count_all_cache_breakpoints(&encoded.body);
+    let (bp_count, _) = count_all_cache_breakpoints(&body);
     assert!(bp_count <= MAX_CACHE_BREAKPOINTS);
 
     // SSE error event handling
@@ -1891,7 +1894,7 @@ async fn a_signed_block_never_moves_to_another_reply() {
         )
         .unwrap();
         assert_eq!(
-            signatures_by_reply(&encoded.body),
+            signatures_by_reply(&encoded.body().unwrap()),
             [expected],
             "turn {turn}, parent {parent:?}"
         );
@@ -1923,7 +1926,11 @@ async fn signed_blocks_are_only_replayed_to_their_account_and_model_family() {
         } else {
             Vec::new()
         };
-        assert_eq!(signatures_by_reply(&encoded.body), [expected], "{model}");
+        assert_eq!(
+            signatures_by_reply(&encoded.body().unwrap()),
+            [expected],
+            "{model}"
+        );
     }
 }
 
@@ -2088,7 +2095,7 @@ async fn calls_without_a_native_id_are_replayed_with_a_derived_one() {
         encode_messages_request_with_options(&default_config(), plan, &EncodeOptions::new())
     };
 
-    let body = encode(&plan).unwrap().body;
+    let body = encode(&plan).unwrap().body().unwrap();
     let blocks: Vec<&Value> = body["messages"]
         .as_array()
         .unwrap()
@@ -2176,7 +2183,7 @@ async fn replay_reply(
         &EncodeOptions::new().with_replay_store(provider.replay_store().as_ref()),
     )
     .unwrap();
-    replies(&encoded.body).remove(0)
+    replies(&encoded.body().unwrap()).remove(0)
 }
 
 #[tokio::test]
@@ -2232,7 +2239,8 @@ async fn signed_blocks_are_left_out_from_the_first_change_before_them() {
         let options = EncodeOptions::new().with_replay_store(store.as_ref());
         let body = encode_messages_request_with_options(config, &plan, &options)
             .unwrap()
-            .body;
+            .body()
+            .unwrap();
         signatures_by_reply(&body).concat()
     };
     let config = default_config();
@@ -2341,10 +2349,11 @@ async fn turn_local_recall_goes_next_to_the_last_user_message() {
             .with_contribution_resolver(&resolver),
     )
     .unwrap();
+    let body = encoded.body().unwrap();
 
     // The older history is unchanged, so its signed block is still valid.
-    assert_eq!(signatures_by_reply(&encoded.body), [["sig_1"]]);
-    let messages = encoded.body["messages"].as_array().unwrap();
+    assert_eq!(signatures_by_reply(&body), [["sig_1"]]);
+    let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages[0]["content"].as_array().unwrap().len(), 1);
     let last: Vec<Option<&str>> = messages[2]["content"]
         .as_array()
@@ -2398,7 +2407,8 @@ fn the_thinking_type_depends_on_the_model() {
         plan.model.clear();
         let body = encode_messages_request_with_options(&config, &plan, &EncodeOptions::new())
             .unwrap()
-            .body;
+            .body()
+            .unwrap();
         assert_eq!(body["thinking"], thinking, "{model} {effort}");
         assert_eq!(body["output_config"], output_config, "{model} {effort}");
         let budget = thinking["budget_tokens"].as_u64().unwrap_or(0);
@@ -2423,8 +2433,10 @@ async fn a_cut_off_reply_is_an_error_and_its_calls_never_run() {
         "\"stop_reason\":\"max_tokens\"",
     );
     assert!(no_arguments.contains("max_tokens"));
+    let done_before_stop = format!("{}data: [DONE]\n\n", without("message_stop"));
     for (cut_off, expected) in [
         (without("message_stop"), "before `message_stop`"),
+        (done_before_stop, "required `message_stop`"),
         (without("content_block_stop"), "inside the arguments"),
         (no_arguments, "inside the arguments"),
     ] {
@@ -2460,7 +2472,8 @@ async fn repeated_ids_of_old_ollama_sessions_become_unique() {
     let body =
         encode_messages_request_with_options(&default_config(), &plan, &EncodeOptions::new())
             .unwrap()
-            .body;
+            .body()
+            .unwrap();
     let blocks: Vec<&Value> = body["messages"]
         .as_array()
         .unwrap()
@@ -2505,6 +2518,38 @@ async fn iterations_without_a_compaction_do_not_hide_the_token_counts() {
         assert_eq!(counted.cached_input_tokens, 100, "{usage}");
         assert_eq!(counted.output_tokens, 7, "{usage}");
     }
+}
+
+#[tokio::test]
+async fn compaction_iterations_sum_reasoning_and_cache_usage() {
+    let content = json!([{ "type": "text", "text": "Done." }]);
+    let usage = json!({
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "output_tokens_details": { "thinking_tokens": 999 },
+        "iterations": [
+            {
+                "type": "compaction",
+                "input_tokens": 10,
+                "output_tokens": 4,
+                "cache_read_input_tokens": 3,
+                "cache_creation_input_tokens": 2,
+                "output_tokens_details": { "thinking_tokens": 1 }
+            },
+            {
+                "type": "message",
+                "input_tokens": 20,
+                "output_tokens": 8,
+                "cache_read_input_tokens": 5,
+                "output_tokens_details": { "reasoning_tokens": 6 }
+            }
+        ]
+    });
+    let counted = run_json(&content, "end_turn", &usage).await.usage;
+    assert_eq!(counted.input_tokens, 40);
+    assert_eq!(counted.cached_input_tokens, 8);
+    assert_eq!(counted.output_tokens, 12);
+    assert_eq!(counted.reasoning_tokens, 7);
 }
 
 #[tokio::test]
@@ -2579,7 +2624,8 @@ async fn text_of_white_space_only_is_not_sent_back() {
         &EncodeOptions::new(),
     )
     .unwrap()
-    .body;
+    .body()
+    .unwrap();
     let blocks = body["messages"][0]["content"].as_array().unwrap();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["text"], "Hi");
@@ -2612,6 +2658,61 @@ fn an_endpoint_with_credentials_is_refused() {
     }
 
     validate("https://llm.example.com/v1/messages?beta=true").unwrap();
+}
+
+#[test]
+fn request_validation_rejects_header_injection_empty_messages_and_sensitive_debug_output() {
+    let injected_secret = "sk-ant-must-not-appear";
+
+    let mut version_injection = default_config();
+    version_injection.anthropic_version = format!("2023-06-01\r\nx-api-key: {injected_secret}");
+    let version_error = version_injection.validate().unwrap_err().to_string();
+    assert!(!version_error.contains(injected_secret), "{version_error}");
+
+    let mut empty_version = default_config();
+    empty_version.anthropic_version.clear();
+    assert!(matches!(
+        empty_version.validate(),
+        Err(AnthropicError::InvalidConfig(message))
+            if message.contains("anthropic_version")
+    ));
+
+    let beta_injection =
+        default_config().with_extra_beta(format!("feature-1,x-api-key:{injected_secret}"));
+    let beta_error = beta_injection.validate().unwrap_err().to_string();
+    assert!(!beta_error.contains(injected_secret), "{beta_error}");
+
+    let empty_plan = base_plan(1, Vec::new(), Vec::new());
+    assert!(matches!(
+        encode_messages_request_with_options(
+            &default_config(),
+            &empty_plan,
+            &EncodeOptions::new()
+        ),
+        Err(AnthropicError::InvalidConfig(message))
+            if message.contains("at least one user or assistant message")
+    ));
+
+    let sensitive_prompt = "private prompt payload must not be formatted";
+    let encoded = encode_messages_request_with_options(
+        &default_config(),
+        &base_plan(
+            1,
+            vec![msg(
+                1,
+                None,
+                1,
+                MessageRole::User,
+                vec![ContentBlock::Text {
+                    text: sensitive_prompt.to_owned(),
+                }],
+            )],
+            Vec::new(),
+        ),
+        &EncodeOptions::new(),
+    )
+    .unwrap();
+    assert!(!format!("{encoded:?}").contains(sensitive_prompt));
 }
 
 #[tokio::test]
