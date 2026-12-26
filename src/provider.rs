@@ -15,8 +15,8 @@ use oms_contracts::{
 use oms_provider_support::{
     EventGate, ImagePayloadResolver, PendingTurnCommit, PreDeltaAttemptOutcome, PreDeltaRetryError,
     ResponseBody, RetryPolicy, RetryableHttpOutcome, TokioRetrySleeper, TurnAckTracker,
-    classify_http_response, classify_turn_completion, execute_pre_delta_with_retry,
-    run_pre_delta_turn, sleep_or_receiver_closed,
+    classify_http_response, execute_pre_delta_with_retry, run_pre_delta_turn,
+    sleep_or_receiver_closed,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker, Provider, SdkError};
 use tokio::sync::mpsc;
@@ -24,8 +24,8 @@ use tokio::sync::mpsc;
 mod retry;
 
 use self::retry::{
-    SlowModeTurnBudget, classify_broker_error_generic, classify_compaction_parse_error,
-    classify_parse_error, classify_pre_response_broker_error,
+    SlowModeTurnBudget, classify_anthropic_turn_completion, classify_broker_error_generic,
+    classify_compaction_parse_error, classify_parse_error, classify_pre_response_broker_error,
 };
 use crate::{
     compaction::{
@@ -859,7 +859,7 @@ impl AnthropicMessagesProvider {
                     if let Ok(mut guard) = latest_report.lock() {
                         *guard = Some(filter_report);
                     }
-                    classify_turn_completion(result, sink)
+                    classify_anthropic_turn_completion(result, sink)
                 }
                 Err(err) => classify_parse_error(err, sink.emitted_any_delta()),
             };

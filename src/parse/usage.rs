@@ -57,11 +57,26 @@ impl UsageAccumulator {
             }
         }
 
-        if let Some(tokens) = val
-            .pointer("/output_tokens_details/thinking_tokens")
-            .or_else(|| val.pointer("/output_tokens_details/reasoning_tokens"))
-            .and_then(Value::as_u64)
-        {
+        let iteration_reasoning = iterations.and_then(|iterations| {
+            let mut seen = false;
+            let sum = iterations
+                .iter()
+                .filter_map(|iteration| {
+                    let tokens = iteration
+                        .pointer("/output_tokens_details/thinking_tokens")
+                        .or_else(|| iteration.pointer("/output_tokens_details/reasoning_tokens"))
+                        .and_then(Value::as_u64);
+                    seen |= tokens.is_some();
+                    tokens
+                })
+                .fold(0, u64::saturating_add);
+            seen.then_some(sum)
+        });
+        if let Some(tokens) = iteration_reasoning.or_else(|| {
+            val.pointer("/output_tokens_details/thinking_tokens")
+                .or_else(|| val.pointer("/output_tokens_details/reasoning_tokens"))
+                .and_then(Value::as_u64)
+        }) {
             self.reasoning_tokens = tokens;
         }
     }

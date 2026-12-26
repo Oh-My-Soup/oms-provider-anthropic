@@ -261,7 +261,7 @@ impl AnthropicQuotaFetcher {
     /// Override the derived `/api/oauth/usage` endpoint URL (validated fail-closed).
     pub fn with_usage_endpoint(mut self, url: impl Into<String>) -> Result<Self, AnthropicError> {
         let candidate = url.into();
-        validate_endpoint_url(&candidate, "usage endpoint URL")?;
+        crate::config::validate_credential_free_endpoint(&candidate, "usage endpoint URL")?;
         self.usage_endpoint = candidate;
         Ok(self)
     }

@@ -15,7 +15,10 @@
 //! - Ephemeral cache breakpoints are planned and applied via [`crate::cache`] respecting the
 //!   hard 4-breakpoint cap and ~20-block lookback window.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+};
 
 use oms_contracts::{
     CacheRetention, ContentBlock, ContentDigest, ExecutionOwner, LogicalCallId, MessageRole,
@@ -55,9 +58,9 @@ mod reply;
 mod tool_results;
 
 pub use images::{
-    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES,
+    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_BYTES,
     ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
-    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ANTHROPIC_REQUEST_NON_IMAGE_HEADROOM_BYTES,
 };
 use images::{ImageSlotKey, encode_image_slot, pre_resolve_newest_images};
 pub use oms_sdk::{ContributionResolver, InMemoryContributionResolver};
@@ -148,14 +151,12 @@ pub const fn anthropic_service_tier(service_tier: ServiceTier) -> Option<&'stati
 }
 
 /// Output of [`encode_messages_request`] / [`encode_messages_request_with_options`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EncodedMessagesRequest {
     /// Exact serialized wire UTF-8 JSON bytes sent directly to `HttpCredentialBroker`,
     /// preserving verbatim signed blocks (`thinking`, `redacted_thinking`, `compaction`,
     /// and `tool_changes`) byte-for-byte with zero reformatting or key reordering.
     pub body_bytes: Vec<u8>,
-    /// Parsed JSON view of `body_bytes` for structured inspection and diagnostics.
-    pub body: Value,
     /// Computed 4-breakpoint, 20-block lookback cache plan applied to this request.
     pub cache_plan: CacheBreakpointPlan,
     /// Deduplicated `anthropic-beta` header tokens required for this request.
@@ -178,17 +179,59 @@ pub struct EncodedMessagesRequest {
     pub stripped_foreign_attachments: usize,
 }
 
+impl EncodedMessagesRequest {
+    /// Parse the structured request body on demand without retaining a second copy of inline
+    /// base64 image payloads in every encoded request.
+    pub fn body(&self) -> Result<Value, AnthropicError> {
+        serde_json::from_slice(&self.body_bytes)
+            .map_err(|error| AnthropicError::Json(error.to_string()))
+    }
+}
+
+impl fmt::Debug for EncodedMessagesRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EncodedMessagesRequest")
+            .field("body_bytes_len", &self.body_bytes.len())
+            .field("cache_plan", &self.cache_plan)
+            .field("required_betas", &self.required_betas)
+            .field("extra_headers", &self.extra_headers)
+            .field("effective_service_tier", &self.effective_service_tier)
+            .field("next_projection_digest", &self.next_projection_digest)
+            .field("prefix_digest", &self.prefix_digest)
+            .field("covered_entries", &self.covered_entries)
+            .field("compatibility_key", &self.compatibility_key)
+            .field(
+                "stripped_foreign_attachments",
+                &self.stripped_foreign_attachments,
+            )
+            .finish()
+    }
+}
+
 /// Resolve the effective model name (`plan.model` falls back to `config.model`).
 pub fn effective_model<'a>(
     config: &'a AnthropicMessagesConfig,
     plan: &'a ProviderRequestPlan,
 ) -> &'a str {
-    let plan_model = plan.model.trim();
-    if plan_model.is_empty() {
-        config.model.trim()
+    if plan.model.is_empty() {
+        &config.model
     } else {
-        plan_model
+        &plan.model
     }
+}
+
+pub(crate) fn validate_model_name(field: &str, model: &str) -> Result<(), AnthropicError> {
+    if model.is_empty()
+        || model != model.trim()
+        || model.chars().any(char::is_whitespace)
+        || model.chars().any(char::is_control)
+    {
+        return Err(AnthropicError::InvalidConfig(format!(
+            "{field} must be non-empty and contain no whitespace or control characters"
+        )));
+    }
+    Ok(())
 }
 
 /// Deterministically compute the projection digest for `covered_entries` under `config`.
@@ -251,11 +294,13 @@ pub(crate) fn encode_messages_request_internal(
     compaction_override: Option<&CompactionEncodeOverride<'_>>,
 ) -> Result<EncodedMessagesRequest, AnthropicError> {
     config.validate()?;
+    if !plan.model.is_empty() {
+        validate_model_name("plan.model", &plan.model)?;
+    }
     let model_name = compaction_override
         .and_then(|ov| ov.model)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| effective_model(config, plan));
+    validate_model_name("effective model", model_name)?;
     if let Some(request_options) = options.request_options {
         request_options.validate()?;
         if let Some(sampling) = request_options.sampling.as_ref() {
@@ -574,9 +619,14 @@ pub(crate) fn encode_messages_request_internal(
             }
         }
     }
-
     if turn_local_idx >= plan.messages.len() {
         push_user_texts(&mut wire_messages, &contributions.turn_local);
+    }
+
+    if wire_messages.is_empty() {
+        return Err(AnthropicError::InvalidConfig(
+            "Anthropic Messages requests require at least one user or assistant message".to_owned(),
+        ));
     }
 
     let prefix_digest = prefix.add_messages(&wire_messages)?.clone();
@@ -703,12 +753,9 @@ pub(crate) fn encode_messages_request_internal(
 
     let body_bytes = serde_json::to_vec(&wire_request)
         .map_err(|error| AnthropicError::Json(error.to_string()))?;
-    let body: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|error| AnthropicError::Json(error.to_string()))?;
-
+    enforce_request_body_limit(body_bytes.len(), ANTHROPIC_MAX_REQUEST_BYTES)?;
     Ok(EncodedMessagesRequest {
         body_bytes,
-        body,
         cache_plan,
         required_betas,
         extra_headers,
@@ -719,6 +766,15 @@ pub(crate) fn encode_messages_request_internal(
         compatibility_key: compat_key,
         stripped_foreign_attachments: resolved_replay.stripped_foreign_attachments,
     })
+}
+
+fn enforce_request_body_limit(body_len: usize, max_bytes: usize) -> Result<(), AnthropicError> {
+    if body_len > max_bytes {
+        return Err(AnthropicError::InvalidConfig(format!(
+            "serialized Anthropic request body exceeds maximum {max_bytes} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -924,4 +980,16 @@ fn require_tool_use_id<'a>(
                 spec.logical_call_id
             ),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ANTHROPIC_MAX_REQUEST_BYTES, enforce_request_body_limit};
+
+    #[test]
+    fn serialized_request_body_limit_is_inclusive() {
+        let max = ANTHROPIC_MAX_REQUEST_BYTES;
+        assert!(enforce_request_body_limit(max, max).is_ok());
+        assert!(enforce_request_body_limit(max.saturating_add(1), max).is_err());
+    }
 }

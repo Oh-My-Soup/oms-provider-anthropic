@@ -3,12 +3,16 @@
 
 use std::{sync::Mutex, time::Duration};
 
-use oms_provider_support::{PendingTurnCommit, PreDeltaAttemptOutcome, is_retryable_sdk_error};
+use oms_contracts::{ProviderFinishReason, ProviderTurnResult};
+use oms_provider_support::{
+    EventGate, PendingTurnCommit, PreDeltaAttemptOutcome, has_visible_assistant_content,
+    is_retryable_http_status, is_retryable_sdk_error,
+};
 use oms_sdk::SdkError;
 
 use crate::{
     compaction::AnthropicCompactionResult,
-    error::AnthropicError,
+    error::{AnthropicError, anthropic_error_status},
     slow_mode::{AnthropicSlowModeRetry, MAX_SLOW_MODE_CAPACITY_ATTEMPTS, MAX_SLOW_MODE_WAIT_MS},
 };
 
@@ -89,17 +93,12 @@ pub(super) fn classify_parse_error(
     err: AnthropicError,
     emitted_any_delta: bool,
 ) -> PreDeltaAttemptOutcome<PendingTurnCommit, AnthropicError> {
-    let retryable_sse_error = matches!(
+    let retryable = matches!(
         &err,
-        AnthropicError::ProviderResponseFailed {
-            code: Some(code),
-            ..
-        } if matches!(
-            code.as_str(),
-            "overloaded_error" | "rate_limit_error" | "api_error"
-        )
+        AnthropicError::ProviderResponseFailed { code, .. }
+            if is_retryable_http_status(anthropic_error_status(code.as_deref()))
     );
-    if retryable_sse_error {
+    if retryable {
         PreDeltaAttemptOutcome::RetryableError {
             error: err,
             emitted_any_delta,
@@ -110,20 +109,39 @@ pub(super) fn classify_parse_error(
     }
 }
 
+pub(super) fn classify_anthropic_turn_completion(
+    result: ProviderTurnResult,
+    gate: EventGate<'_>,
+) -> PreDeltaAttemptOutcome<PendingTurnCommit, AnthropicError> {
+    let (emitted_any_delta, staged_events) = gate.into_staged();
+    let non_reasoning_output = result
+        .usage
+        .output_tokens
+        .saturating_sub(result.usage.reasoning_tokens);
+    let benign_empty = !emitted_any_delta
+        && !has_visible_assistant_content(&result)
+        && result.finish_reason == ProviderFinishReason::Stop
+        && non_reasoning_output <= 3;
+    let commit = PendingTurnCommit::new(result, staged_events);
+    if benign_empty {
+        PreDeltaAttemptOutcome::EmptyCompletion {
+            result: commit,
+            emitted_any_delta,
+        }
+    } else {
+        PreDeltaAttemptOutcome::Completed(commit)
+    }
+}
+
 pub(super) fn classify_compaction_parse_error(
     err: AnthropicError,
 ) -> PreDeltaAttemptOutcome<AnthropicCompactionResult, AnthropicError> {
-    let retryable_sse_error = matches!(
+    let retryable = matches!(
         &err,
-        AnthropicError::ProviderResponseFailed {
-            code: Some(code),
-            ..
-        } if matches!(
-            code.as_str(),
-            "overloaded_error" | "rate_limit_error" | "api_error"
-        )
+        AnthropicError::ProviderResponseFailed { code, .. }
+            if is_retryable_http_status(anthropic_error_status(code.as_deref()))
     );
-    if retryable_sse_error {
+    if retryable {
         PreDeltaAttemptOutcome::RetryableError {
             error: err,
             emitted_any_delta: false,

@@ -2,7 +2,7 @@
 //! `compaction` blocks and verbatim `tool_changes` as durable
 //! `ReplayMode::NativeCompaction` attachments (`RFC-0001 §4.4 Slot 1, R9`).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use oms_contracts::{
     ContentDigest, ModelRequestOptions, ModuleId, PROVIDER_ATTACHMENT_VERSION, ProviderRequestPlan,
@@ -15,9 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    config::{AnthropicMessagesConfig, PROVIDER_MODULE_ID},
-    encode::{CompactionEncodeOverride, EncodeOptions, encode_messages_request_internal},
-    endpoint_url::validate_endpoint_url,
+    config::{AnthropicMessagesConfig, PROVIDER_MODULE_ID, validate_credential_free_endpoint},
+    encode::{
+        CompactionEncodeOverride, EncodeOptions, encode_messages_request_internal,
+        validate_model_name,
+    },
     error::{AnthropicError, ERROR_FORMAT},
     parse::usage::UsageAccumulator,
     replay::{AnthropicNativeCompactionPayload, ReplayPayloadStore, VerbatimJson},
@@ -109,10 +111,13 @@ impl AnthropicCompactionOptions {
                 ));
             }
         }
-        if let Some(ref endpoint) = self.endpoint_override {
-            validate_endpoint_url(endpoint, "compaction endpoint_override")?;
+        if let Some(endpoint) = &self.endpoint_override {
+            validate_credential_free_endpoint(endpoint, "compaction endpoint_override")?;
         }
-        if let Some(ref req_opts) = self.request_options {
+        if let Some(model) = &self.model_override {
+            validate_model_name("compaction model_override", model)?;
+        }
+        if let Some(req_opts) = &self.request_options {
             req_opts.validate()?;
         }
         Ok(())
@@ -120,14 +125,12 @@ impl AnthropicCompactionOptions {
 }
 
 /// Encoded wire request for an Anthropic Beta on-demand compaction call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct EncodedCompactionRequest {
     /// Target endpoint URL (default `config.endpoint_url`, or validated `endpoint_override`).
     pub endpoint_url: String,
     /// Exact serialized UTF-8 JSON body bytes preserving verbatim signed blocks byte-for-byte.
     pub body_bytes: Vec<u8>,
-    /// Parsed JSON view of `body_bytes` for structured inspection.
-    pub body: Value,
     /// Deduplicated `anthropic-beta` header tokens (always includes `compact-2026-09-04`).
     pub required_betas: Vec<String>,
     /// Additional non-credential headers (e.g. `anthropic-usage-limit: slow`).
@@ -138,6 +141,29 @@ pub struct EncodedCompactionRequest {
     pub covered_entries: Vec<u64>,
     /// Compatibility key scoping the resulting `NativeCompaction` replay attachment.
     pub compatibility_key: ReplayCompatibilityKey,
+}
+
+impl EncodedCompactionRequest {
+    /// Parse the structured request body only when inspection is needed.
+    pub fn body(&self) -> Result<Value, AnthropicError> {
+        serde_json::from_slice(&self.body_bytes)
+            .map_err(|error| AnthropicError::Json(error.to_string()))
+    }
+}
+
+impl fmt::Debug for EncodedCompactionRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EncodedCompactionRequest")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("body_bytes_len", &self.body_bytes.len())
+            .field("required_betas", &self.required_betas)
+            .field("extra_headers", &self.extra_headers)
+            .field("prefix_digest", &self.prefix_digest)
+            .field("covered_entries", &self.covered_entries)
+            .field("compatibility_key", &self.compatibility_key)
+            .finish()
+    }
 }
 
 /// Parsed result of an Anthropic Beta remote compaction (`compact_remote`) call.
@@ -215,7 +241,6 @@ pub fn encode_compaction_request(
     Ok(EncodedCompactionRequest {
         endpoint_url,
         body_bytes: encoded.body_bytes,
-        body: encoded.body,
         required_betas: encoded.required_betas,
         extra_headers: encoded.extra_headers,
         prefix_digest: encoded.prefix_digest,
@@ -470,7 +495,10 @@ fn ingest_compaction_sse_frame(
         return Ok(false);
     }
     if trimmed == "[DONE]" {
-        return Ok(true);
+        return Err(AnthropicError::MalformedResponse(
+            "Anthropic compaction SSE stream received `[DONE]` before required `message_stop`"
+                .to_owned(),
+        ));
     }
 
     let payload: Value = serde_json::from_str(trimmed).map_err(|error| {
