@@ -20,32 +20,11 @@ use crate::{
 pub fn encode_tool_outcome(outcome: &ToolOutcome) -> (String, bool) {
     match outcome {
         ToolOutcome::Completed { output } => {
-            let mut text_segments: Vec<String> = Vec::new();
-            for block in &output.content_blocks {
-                match block {
-                    ContentBlock::Text { text } => text_segments.push(text.clone()),
-                    ContentBlock::Redacted { reason, .. } => {
-                        text_segments.push(format!("[redacted: {reason}]"));
-                    }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                        text_segments.push(format!("[artifact: {display} ({media_type})]"));
-                    }
-                    ContentBlock::ImageRef {
-                        blob_ref,
-                        media_type,
-                    } => {
-                        text_segments.push(format!("[image_ref: {media_type} {blob_ref}]"));
-                    }
-                    ContentBlock::Reasoning { .. }
-                    | ContentBlock::ToolCall(_)
-                    | ContentBlock::ToolResult(_) => {}
-                }
-            }
+            let text_segments: Vec<String> = output
+                .content_blocks
+                .iter()
+                .filter_map(tool_output_block_text)
+                .collect();
             let joined = text_segments.join("\n");
             let content = if !joined.trim().is_empty() {
                 joined
@@ -163,6 +142,28 @@ fn ensure_non_empty_error(candidate: String, fallback: &str) -> String {
     }
 }
 
+fn tool_output_block_text(block: &ContentBlock) -> Option<String> {
+    match block {
+        ContentBlock::Text { text } => Some(text.clone()),
+        ContentBlock::Redacted { reason, .. } => Some(format!("[redacted: {reason}]")),
+        ContentBlock::ArtifactRef {
+            blob_ref,
+            media_type,
+            label,
+        } => {
+            let display = label.as_deref().unwrap_or(blob_ref.as_str());
+            Some(format!("[artifact: {display} ({media_type})]"))
+        }
+        ContentBlock::ImageRef {
+            blob_ref,
+            media_type,
+        } => Some(format!("[image_ref: {media_type} {blob_ref}]")),
+        ContentBlock::Reasoning { .. }
+        | ContentBlock::ToolCall(_)
+        | ContentBlock::ToolResult(_) => None,
+    }
+}
+
 /// Encode `results` in the order of the preceding assistant turn's `tool_use` blocks.
 pub(super) fn encode_ordered_tool_results(
     results: &[(usize, usize, &ToolResultBlock)],
@@ -232,11 +233,6 @@ fn encode_tool_outcome_wire(
             let mut content_blocks: Vec<Value> = Vec::new();
             for (sub_idx, block) in output.content_blocks.iter().enumerate() {
                 match block {
-                    ContentBlock::Text { text } => {
-                        if !text.trim().is_empty() {
-                            content_blocks.push(json!({ "type": "text", "text": text }));
-                        }
-                    }
                     ContentBlock::ImageRef {
                         blob_ref,
                         media_type,
@@ -252,22 +248,14 @@ fn encode_tool_outcome_wire(
                             resolved_images,
                         ));
                     }
-                    ContentBlock::ArtifactRef {
-                        blob_ref,
-                        media_type,
-                        label,
-                    } => {
-                        let display = label.as_deref().unwrap_or(blob_ref.as_str());
-                        content_blocks.push(json!({
-                            "type": "text",
-                            "text": format!("[artifact: {display} ({media_type})]"),
-                        }));
-                    }
-                    ContentBlock::Redacted { reason, .. } => {
-                        content_blocks.push(json!({
-                            "type": "text",
-                            "text": format!("[redacted: {reason}]"),
-                        }));
+                    ContentBlock::Text { .. }
+                    | ContentBlock::ArtifactRef { .. }
+                    | ContentBlock::Redacted { .. } => {
+                        if let Some(text) = tool_output_block_text(block) {
+                            if !text.trim().is_empty() {
+                                content_blocks.push(json!({ "type": "text", "text": text }));
+                            }
+                        }
                     }
                     ContentBlock::Reasoning { .. }
                     | ContentBlock::ToolCall(_)

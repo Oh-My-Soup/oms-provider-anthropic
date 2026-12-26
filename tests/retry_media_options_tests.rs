@@ -28,13 +28,15 @@ use oms_contracts::{
     SessionId, ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_provider_anthropic::{
-    ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
-    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, AnthropicCacheTtl, AnthropicError,
-    AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicThinkingConfig,
-    AtomicEpochProvider, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT, EXTENDED_CACHE_TTL_BETA,
-    EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA, ImageEncodeError,
-    ImagePayloadResolver, InMemoryImagePayloadResolver, PROVIDER_MODULE_ID, RetryPolicy,
-    anthropic_max_request_images, anthropic_service_tier, encode_messages_request_with_options,
+    ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_BYTES,
+    ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ANTHROPIC_REQUEST_NON_IMAGE_HEADROOM_BYTES,
+    AnthropicCacheTtl, AnthropicError, AnthropicMessagesConfig, AnthropicMessagesProvider,
+    AnthropicThinkingConfig, AtomicEpochProvider, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+    EXTENDED_CACHE_TTL_BETA, EncodeOptions, EpochSnapshot, FixedClock, INTERLEAVED_THINKING_BETA,
+    ImageEncodeError, ImagePayloadResolver, InMemoryImagePayloadResolver, PROVIDER_MODULE_ID,
+    RetryPolicy, anthropic_max_request_images, anthropic_service_tier,
+    encode_messages_request_with_options,
 };
 use oms_provider_support::{ImagePayloadLookup, encode_base64};
 use oms_sdk::{HttpBrokerStreamResponse, HttpCredentialBroker, Provider, SdkError};
@@ -581,6 +583,73 @@ async fn pre_delta_overloaded_sse_error_retries_cleanly_before_any_delta() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stream_error_types_share_http_status_and_retry_classification() {
+    let policy = RetryPolicy::default()
+        .with_max_attempts(2)
+        .with_base_delay(Duration::from_millis(1))
+        .with_max_delay(Duration::from_millis(10))
+        .with_max_total_wait(Duration::from_secs(1));
+
+    let timeout_error = sse_reply(&[
+        json!({ "type": "message_start", "message": { "id": "msg_timeout_1" } }),
+        json!({
+            "type": "error",
+            "error": { "type": "timeout_error", "message": "upstream timed out" }
+        }),
+    ]);
+    let timeout_broker = Arc::new(SequenceMockBroker::new(vec![
+        timeout_error,
+        sse_text_ok("msg_timeout_recovered", "Recovered"),
+    ]));
+    let timeout_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(policy),
+        timeout_broker.clone(),
+    )
+    .unwrap();
+    let (timeout_tx, _timeout_rx) = mpsc::channel(16);
+    let recovered = timeout_provider
+        .stream_turn(text_plan("retry timeout error"), timeout_tx)
+        .await
+        .expect("timeout_error must map to retryable HTTP 504");
+    assert_eq!(
+        recovered.response_id.as_deref(),
+        Some("msg_timeout_recovered")
+    );
+    assert_eq!(timeout_broker.captured().len(), 2);
+
+    let billing_error = sse_reply(&[
+        json!({ "type": "message_start", "message": { "id": "msg_billing_1" } }),
+        json!({
+            "type": "error",
+            "error": { "type": "billing_error", "message": "payment required" }
+        }),
+    ]);
+    let billing_broker = Arc::new(SequenceMockBroker::new(vec![
+        billing_error,
+        sse_text_ok("msg_billing_must_not_retry", "unreachable"),
+    ]));
+    let billing_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(policy),
+        billing_broker.clone(),
+    )
+    .unwrap();
+    let (billing_tx, _billing_rx) = mpsc::channel(16);
+    let error = billing_provider
+        .stream_turn(text_plan("billing error"), billing_tx)
+        .await
+        .expect_err("billing_error must not retry");
+    assert!(matches!(
+        error,
+        SdkError::ProviderRejected {
+            status: 402,
+            retryable: false,
+            ..
+        }
+    ));
+    assert_eq!(billing_broker.captured().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pre_delta_failure_still_delivers_request_acknowledged_and_does_not_retry_timeout_or_post_200_drop()
  {
     let policy = RetryPolicy::default()
@@ -839,6 +908,27 @@ async fn benign_empty_completion_retries_without_duplicate_events_and_respects_b
         1
     );
 
+    // Anthropic documents empty end_turn replies using two or three output tokens as benign.
+    for output_tokens in [2u64, 3] {
+        let broker = Arc::new(SequenceMockBroker::new(vec![
+            sse_empty_ok("msg_small_empty", "end_turn", output_tokens),
+            sse_text_ok("msg_small_empty_recovered", "Recovered"),
+        ]));
+        let provider =
+            AnthropicMessagesProvider::new(base_config().with_retry_policy(policy), broker.clone())
+                .unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let recovered = provider
+            .stream_turn_typed(text_plan("small empty"), tx)
+            .await
+            .expect("two- and three-token empty completions must retry");
+        assert_eq!(
+            recovered.response_id.as_deref(),
+            Some("msg_small_empty_recovered")
+        );
+        assert_eq!(broker.captured().len(), 2);
+    }
+
     // Case B: Budget exhaustion returns final empty turn cleanly with exactly one Completed event.
     let broker_exhausted = Arc::new(SequenceMockBroker::new(vec![
         sse_empty_ok("msg_empty_a", "end_turn", 0),
@@ -1015,6 +1105,60 @@ impl ImagePayloadResolver for OversizedStubResolver {
     }
 }
 
+fn png_header(width: u32, height: u32, unique: u8) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(25);
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.push(unique);
+    bytes
+}
+
+#[test]
+fn image_dimensions_and_request_headroom_degrade_before_base64_encoding() {
+    assert_eq!(
+        ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES + ANTHROPIC_REQUEST_NON_IMAGE_HEADROOM_BYTES,
+        ANTHROPIC_MAX_REQUEST_BYTES
+    );
+
+    let encode_pngs = |dimensions: &[(u32, u32)]| {
+        let mut resolver = InMemoryImagePayloadResolver::new();
+        let mut blocks = Vec::new();
+        for (index, &(width, height)) in dimensions.iter().enumerate() {
+            let bytes = png_header(width, height, u8::try_from(index).unwrap_or(u8::MAX));
+            let blob_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&bytes));
+            resolver.insert(blob_ref.clone(), bytes);
+            blocks.push(ContentBlock::ImageRef {
+                blob_ref,
+                media_type: "image/png".to_owned(),
+            });
+        }
+        let encoded = encode_messages_request_with_options(
+            &base_config(),
+            &simple_plan(vec![user_message(1, blocks)]),
+            &EncodeOptions::new().with_image_resolver(&resolver),
+        )
+        .unwrap();
+        encoded.body().unwrap()
+    };
+
+    let normal_request = encode_pngs(&[(3_001, 1), (8_001, 1)]);
+    assert_eq!(normal_request["messages"][0]["content"][0]["type"], "image");
+    assert_eq!(normal_request["messages"][0]["content"][1]["type"], "text");
+
+    let many_dimensions = vec![(3_001, 1); 21];
+    let many_request = encode_pngs(&many_dimensions);
+    assert!(
+        many_request["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] == "text"),
+        "requests with more than 20 images must enforce the 3000px side limit"
+    );
+}
 #[tokio::test]
 async fn multimodal_image_ref_encodes_native_anthropic_base64_blocks_and_tool_results() {
     let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-bytes".to_vec();
@@ -1211,7 +1355,8 @@ async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keepin
         ] {
             let encoded = encode_messages_request_with_options(&base_config(), &plan, &opts)
                 .expect("unsupported MIME must degrade to placeholder text");
-            let block = &encoded.body["messages"][0]["content"][0];
+            let body = encoded.body().unwrap();
+            let block = &body["messages"][0]["content"][0];
             assert_eq!(block["type"], "text");
             assert_eq!(
                 block["text"],
@@ -1238,12 +1383,10 @@ async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keepin
         &EncodeOptions::new().with_image_resolver(&oversized_resolver),
     )
     .expect("oversized image must degrade to text placeholder");
+    let oversized_body = oversized_encoded.body().unwrap();
+    assert_eq!(oversized_body["messages"][0]["content"][0]["type"], "text");
     assert_eq!(
-        oversized_encoded.body["messages"][0]["content"][0]["type"],
-        "text"
-    );
-    assert_eq!(
-        oversized_encoded.body["messages"][0]["content"][0]["text"],
+        oversized_body["messages"][0]["content"][0]["text"],
         format!("[image_ref: image/jpeg {huge_ref}]")
     );
 
@@ -1267,15 +1410,16 @@ async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keepin
         };
         let encoded = encode_messages_request_with_options(&base_config(), &plan, &opts)
             .expect("unresolvable image must degrade to placeholder text");
-        assert_eq!(encoded.body["messages"][0]["content"][0]["type"], "text");
+        let body = encoded.body().unwrap();
+        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
         assert_eq!(
-            encoded.body["messages"][0]["content"][0]["text"],
+            body["messages"][0]["content"][0]["text"],
             format!("[image_ref: {media_type} {blob_ref}]")
         );
     }
 
-    // 4. Exceeding 100 images on a 200k-context model keeps the 100 NEWEST images and replaces
-    //    the OLDEST images with text placeholders instead of failing the turn.
+    // 4. Exceeding 100 images on a 200k-context model evicts the oldest images in a batch of ten
+    //    so the placeholder/native boundary remains stable across consecutive tool-loop turns.
     let mut oldest_to_newest = Vec::with_capacity(ANTHROPIC_MAX_REQUEST_IMAGES + 3);
     let mut many_resolver = InMemoryImagePayloadResolver::new();
     for idx in 0..(ANTHROPIC_MAX_REQUEST_IMAGES + 3) {
@@ -1298,12 +1442,13 @@ async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keepin
         &EncodeOptions::new().with_image_resolver(&many_resolver),
     )
     .expect("over-cap image history must degrade oldest images to placeholders");
-    let content_200k = capped_200k.body["messages"][0]["content"]
+    let capped_200k_body = capped_200k.body().unwrap();
+    let content_200k = capped_200k_body["messages"][0]["content"]
         .as_array()
         .unwrap();
     assert_eq!(content_200k.len(), ANTHROPIC_MAX_REQUEST_IMAGES + 3);
     for (idx, block) in content_200k.iter().enumerate() {
-        if idx < 3 {
+        if idx < 10 {
             assert_eq!(block["type"], "text", "oldest image {idx} should degrade");
             assert_eq!(
                 block["text"],
@@ -1316,6 +1461,30 @@ async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keepin
             );
         }
     }
+
+    let next_bytes = b"img-payload-next-turn".to_vec();
+    let next_ref = BlobRef::from_sha256_digest(&ContentDigest::sha256_of(&next_bytes));
+    many_resolver.insert(next_ref.clone(), next_bytes);
+    let mut next_blocks = many_plan.messages[0].content.clone();
+    next_blocks.push(ContentBlock::ImageRef {
+        blob_ref: next_ref,
+        media_type: "image/png".to_owned(),
+    });
+    let next_plan = simple_plan(vec![user_message(1, next_blocks)]);
+    let next_encoded = encode_messages_request_with_options(
+        &base_config(),
+        &next_plan,
+        &EncodeOptions::new().with_image_resolver(&many_resolver),
+    )
+    .unwrap();
+    let next_body = next_encoded.body().unwrap();
+    let next_content = next_body["messages"][0]["content"].as_array().unwrap();
+    assert!(
+        next_content[..10]
+            .iter()
+            .all(|block| block["type"] == "text")
+    );
+    assert_eq!(next_content[10]["type"], "image");
 
     // 5. A 1M-context model (e.g. claude-opus-4-6) accepts > 100 images natively (up to 600).
     let mut long_ctx_plan = many_plan;
@@ -1332,9 +1501,8 @@ async fn unresolvable_and_over_budget_images_degrade_to_text_placeholders_keepin
         &EncodeOptions::new().with_image_resolver(&many_resolver),
     )
     .expect("1M-context model must accept > 100 images");
-    let content_1m = long_ctx_encoded.body["messages"][0]["content"]
-        .as_array()
-        .unwrap();
+    let long_ctx_body = long_ctx_encoded.body().unwrap();
+    let content_1m = long_ctx_body["messages"][0]["content"].as_array().unwrap();
     assert!(
         content_1m.iter().all(|block| block["type"] == "image"),
         "all 103 images must stay native on a 1M-context model"
@@ -1441,7 +1609,8 @@ fn failed_tool_result_with_image_emits_text_only_content_without_image_blocks() 
         &EncodeOptions::new().with_image_resolver(&resolver),
     )
     .expect("failed tool result with image must encode cleanly");
-    let tool_result_block = &encoded.body["messages"][2]["content"][0];
+    let encoded_body = encoded.body().unwrap();
+    let tool_result_block = &encoded_body["messages"][2]["content"][0];
     assert_eq!(tool_result_block["type"], "tool_result");
     assert_eq!(tool_result_block["is_error"], true);
     let content_text = tool_result_block["content"]
@@ -1611,8 +1780,9 @@ async fn model_request_options_encode_sampling_service_tier_and_cache_retention_
         ),
     )
     .unwrap();
+    let ephemeral_body = ephemeral_override.body().unwrap();
     assert_eq!(
-        ephemeral_override.body["system"][0]["cache_control"],
+        ephemeral_body["system"][0]["cache_control"],
         json!({ "type": "ephemeral" })
     );
     assert!(
