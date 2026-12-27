@@ -168,7 +168,10 @@ async fn process_sse_frame(
         return Ok(false);
     }
     if trimmed == "[DONE]" {
-        return Ok(true);
+        return Err(AnthropicError::MalformedResponse(
+            "Anthropic SSE stream emitted `[DONE]` before the required `message_stop` event"
+                .to_owned(),
+        ));
     }
 
     let payload: Value = serde_json::from_str(trimmed).map_err(|error| {

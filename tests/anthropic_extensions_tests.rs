@@ -644,7 +644,13 @@ async fn slow_mode_and_extended_context_headers_are_opt_in_and_wire_encoded() {
     // 1. Default config: no service_tier, no anthropic-usage-limit, no context-1m beta.
     let default_encoded =
         encode_messages_request_with_options(&base_config(), &plan, &EncodeOptions::new()).unwrap();
-    assert!(default_encoded.body.get("service_tier").is_none());
+    assert!(
+        default_encoded
+            .body()
+            .unwrap()
+            .get("service_tier")
+            .is_none()
+    );
     assert!(
         !default_encoded
             .extra_headers
@@ -1296,6 +1302,14 @@ async fn remote_compaction_supports_sse_retry_and_fails_closed_on_invalid_inputs
             .await,
         Err(AnthropicError::InvalidConfig(_))
     ));
+    let bad_model_opts =
+        AnthropicCompactionOptions::new().with_model_override(" claude-sonnet-4-5");
+    assert!(matches!(
+        noop_provider
+            .compact_remote(&text_plan("Bad model"), &bad_model_opts)
+            .await,
+        Err(AnthropicError::InvalidConfig(_))
+    ));
     assert_eq!(noop_broker.request_count(), 0);
 }
 
@@ -1476,6 +1490,7 @@ async fn stream_markup_healer_cleans_leaked_markup_while_preserving_signed_think
         &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
     )
     .expect("turn 2 replay with preserved signed thinking must succeed");
+    let encoded_turn2_body = encoded_turn2.body().unwrap();
 
     let wire_turn2 = std::str::from_utf8(&encoded_turn2.body_bytes).unwrap();
     assert!(
@@ -1486,7 +1501,7 @@ async fn stream_markup_healer_cleans_leaked_markup_while_preserving_signed_think
         wire_turn2.contains(raw_redacted_block),
         "exact redacted_thinking raw JSON must replay byte-for-byte"
     );
-    let assistant_blocks = encoded_turn2.body["messages"][1]["content"]
+    let assistant_blocks = encoded_turn2_body["messages"][1]["content"]
         .as_array()
         .unwrap();
     assert_eq!(assistant_blocks[0]["type"], "thinking");
@@ -1716,7 +1731,8 @@ async fn stream_markup_healer_preserves_clean_interleaved_signed_thinking_blocks
         &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
     )
     .unwrap();
-    let blocks = encoded.body["messages"][1]["content"].as_array().unwrap();
+    let encoded_body = encoded.body().unwrap();
+    let blocks = encoded_body["messages"][1]["content"].as_array().unwrap();
     assert_eq!(blocks.len(), 4);
     assert_eq!(blocks[0]["signature"], "sig_first_01");
     assert_eq!(blocks[1]["text"], "First clean paragraph.");
@@ -2364,7 +2380,8 @@ fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header
             &EncodeOptions::new().with_request_options(&req_opts),
         )
         .unwrap();
-        assert_eq!(encoded.body["service_tier"], "auto");
+        let body = encoded.body().unwrap();
+        assert_eq!(body["service_tier"], "auto");
         assert!(
             !encoded
                 .extra_headers
@@ -2382,7 +2399,8 @@ fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header
         &EncodeOptions::new().with_slow_mode(false),
     )
     .unwrap();
-    assert!(suppressed.body.get("service_tier").is_none());
+    let suppressed_body = suppressed.body().unwrap();
+    assert!(suppressed_body.get("service_tier").is_none());
     assert!(
         !suppressed
             .extra_headers
@@ -2398,7 +2416,8 @@ fn service_tier_and_slow_mode_overrides_never_emit_contradictory_body_and_header
         &EncodeOptions::new().with_slow_mode(true),
     )
     .unwrap();
-    assert_eq!(forced_slow.body["service_tier"], "standard_only");
+    let forced_slow_body = forced_slow.body().unwrap();
+    assert_eq!(forced_slow_body["service_tier"], "standard_only");
     assert_eq!(
         forced_slow
             .extra_headers
@@ -2661,6 +2680,31 @@ async fn remote_compaction_rejects_truncated_sse_and_abnormal_or_malformed_stop_
     assert!(matches!(trunc_err, AnthropicError::MalformedResponse(_)));
     assert!(trunc_store.is_empty());
 
+    // `[DONE]` is only a transport sentinel and cannot replace the required terminal delta/stop.
+    let done_store = Arc::new(InMemoryReplayPayloadStore::new());
+    let done_body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_done_early\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":\"Incomplete.\",\"signature\":\"sig_done\"}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let done_provider = AnthropicMessagesProvider::new(
+        base_config().with_retry_policy(RetryPolicy::default().with_max_attempts(1)),
+        Arc::new(MockBroker::queued(vec![Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "text/event-stream".to_owned())]),
+            body: done_body.as_bytes().to_vec(),
+            final_url: DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT.to_owned(),
+            redirect_count: 0,
+        })])),
+    )
+    .unwrap()
+    .with_replay_store(done_store.clone());
+    assert!(matches!(
+        done_provider.compact_remote(&plan, &compact_opts).await,
+        Err(AnthropicError::MalformedResponse(message))
+            if message.contains("required `message_stop`")
+    ));
+    assert!(done_store.is_empty());
     // 2. Trailing `message_stop` without final blank line (decoded by `decoder.finish()`) succeeds.
     let trailing_stop_body = concat!(
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tail_stop\",\"usage\":{\"input_tokens\":50}}}\n\n",
@@ -3393,6 +3437,7 @@ async fn stream_markup_healer_invalidates_later_signed_blocks_after_empty_leaked
                 &EncodeOptions::new().with_replay_store(replay_store.as_ref()),
             )
             .expect("follow-up replay must succeed");
+            let encoded_followup_body = encoded_followup.body().unwrap();
 
             let wire_followup = std::str::from_utf8(&encoded_followup.body_bytes).unwrap();
             assert!(
@@ -3408,7 +3453,7 @@ async fn stream_markup_healer_invalidates_later_signed_blocks_after_empty_leaked
                 "later redacted_thinking block after drained empty leaked tag must be omitted (tag={empty_tag:?}, trailing={with_trailing_text}, json={use_json_fallback})"
             );
 
-            let replayed_blocks = encoded_followup.body["messages"][1]["content"]
+            let replayed_blocks = encoded_followup_body["messages"][1]["content"]
                 .as_array()
                 .unwrap();
             assert_eq!(replayed_blocks[0]["type"], "thinking");
@@ -4248,6 +4293,25 @@ fn endpoint_url_validation_rejects_userinfo_controls_traversal_fragments_and_hos
             .expect_err(&format!("cache_touch_endpoint_url must reject {bad_url:?}"));
         assert!(matches!(touch_err, AnthropicError::InvalidConfig(_)));
         assert!(!touch_err.to_string().contains("topsecret"));
+    }
+
+    for credential_url in [
+        "https://proxy.example/v1/messages?api_key=topsecret",
+        "https://proxy.example/v1/messages?access%5Ftoken=topsecret",
+    ] {
+        let compaction_error = AnthropicCompactionOptions::new()
+            .with_endpoint_override(credential_url)
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(!compaction_error.contains("topsecret"));
+
+        let quota_error = AnthropicQuotaFetcher::new(base_config(), noop_broker.clone())
+            .unwrap()
+            .with_usage_endpoint(credential_url)
+            .unwrap_err()
+            .to_string();
+        assert!(!quota_error.contains("topsecret"));
     }
 
     // Valid endpoints including query strings, custom ports, and IPv6 literals are accepted.

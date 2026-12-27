@@ -77,13 +77,14 @@ pub use config::{
     PROVIDER_VERSION, RetryPolicy, StaticEpochProvider, SystemClock, model_family,
 };
 pub use encode::{
-    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES,
+    ANTHROPIC_MAX_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_IMAGE_RAW_BYTES, ANTHROPIC_MAX_REQUEST_BYTES,
     ANTHROPIC_MAX_REQUEST_IMAGE_BASE64_BYTES, ANTHROPIC_MAX_REQUEST_IMAGES,
-    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ContributionResolver, EncodeOptions,
-    EncodedImageBlock, EncodedMessagesRequest, ImageEncodeError, ImagePayloadResolver,
-    InMemoryContributionResolver, InMemoryImagePayloadResolver, anthropic_service_tier,
-    compute_projection_digest, effective_model, encode_messages_request,
-    encode_messages_request_with_options, encode_tool_descriptor, encode_tool_outcome,
+    ANTHROPIC_MAX_REQUEST_IMAGES_LONG_CONTEXT, ANTHROPIC_REQUEST_NON_IMAGE_HEADROOM_BYTES,
+    ContributionResolver, EncodeOptions, EncodedImageBlock, EncodedMessagesRequest,
+    ImageEncodeError, ImagePayloadResolver, InMemoryContributionResolver,
+    InMemoryImagePayloadResolver, anthropic_service_tier, compute_projection_digest,
+    effective_model, encode_messages_request, encode_messages_request_with_options,
+    encode_tool_descriptor, encode_tool_outcome,
 };
 pub use error::{AnthropicError, MalformedCorrelationKind};
 pub use keepalive::{
